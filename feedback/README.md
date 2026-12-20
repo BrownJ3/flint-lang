@@ -36,6 +36,8 @@ Use the same terminal and keep the same `trial` value throughout. Open that scra
 3. In the browser's `SubmissionLabels(...)`, insert `"Device tested (required)"` immediately after the build label. Flint creates the text input and passes its value to `submit_form(input: Submission)`. In `display_session`, append `+ optional_prefix(item.device)` to `label` so the new value appears in the saved list.
 4. Save the browser file. The preview reloads automatically. Try saving with the device field blank. You should get **Enter the device you tested.** Fill it in and save an entry named **After**. Stop the server, run the command again, and reload. Both entries should be present. **Before** should show **Not recorded**, and **After** should show the device you entered.
 
+![The finished walkthrough. The new Device field sits in the form, and the saved list shows a session with a device above an older one marked Not recorded.](../docs/feedback-preview.png)
+
 The compiler catches missing labels and stale record constructors. Displaying the device in the saved list is still a separate choice. The browser check verifies that part.
 
 ## Troubleshooting

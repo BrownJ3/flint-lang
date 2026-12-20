@@ -1,25 +1,44 @@
-# Flint
+<h1><img src="docs/header.png" alt="Flint. One typed language for the browser and the server. A browser function validates a Submission and calls submit, a server function that receives the same Submission type."></h1>
 
-**One typed web app, from browser form to server function.**
+<p align="center">
+  <a href="#quickstart"><b>Quickstart</b></a> &nbsp;·&nbsp;
+  <a href="#examples"><b>Examples</b></a> &nbsp;·&nbsp;
+  <a href="docs/language.md"><b>Language</b></a> &nbsp;·&nbsp;
+  <a href="docs/runtime.md"><b>Runtime</b></a> &nbsp;·&nbsp;
+  <a href="docs/compiler.md"><b>Compiler</b></a>
+</p>
 
-Flint is an experimental language for building small full-stack web apps. Define your data once, bind a browser form to it, and call the server through a typed Flint function. Both sides compile to WebAssembly.
+Flint is an experimental language for small full-stack web apps. Define your data once, bind a form to it, and call the server like any other function. Both sides compile to WebAssembly.
 
-## Why Flint?
+## Change the type. Flint finds the rest.
 
-Adding a required field usually means keeping the form, validation, request, and server in sync. In Flint, the browser and server share the record and validation. If an edit leaves a form label or constructor behind, the compiler points to the file and line. Save the fix and the preview reloads with your saved records intact.
+Add a required field to a record:
 
-Here is the browser-side call from the [Feedback app](feedback/browser.fl). The form supplies a typed `Submission`. The `?` returns a validation error early, and `submit(clean)` calls the [Flint server function](feedback/server.fl).
-
-```flint
-fn send_feedback(input: Submission) -> SubmitResult {
-  let clean = validate(input)?
-  submit(clean)
-}
+```diff
+ type Submission {
+   name: String
+   build: String
++  device: String
+   rating: Int
 ```
+
+Flint stops at each constructor you haven't updated, first on the server and then in the browser. Your last working page stays up while you fix it.
+
+![The Feedback app still running behind a Flint error. It points to browser.fl line 5, column 16, where SubmissionLabels expected 6 arguments including device and got 5.](docs/compile-error.png)
+
+Save the fix and the page reloads with your saved records intact. [Try it yourself](feedback/README.md#add-a-required-field) in a scratch copy.
+
+## What you get
+
+- **Forms from records.** `bind_form` builds the inputs and hands you a typed value.
+- **Server calls without plumbing.** Call a `server fn` from the browser. Flint checks the types on both sides and keeps the function body on the server.
+- **Typed outcomes.** A `match` must cover every outcome, and `?` returns a typed error early.
+- **Storage built in.** Save records to JSON files, or use SQLite for bound query parameters and edit-conflict detection.
+- **Ready for coding agents.** Every new app includes an `AGENTS.md` language reference, and `flint check --json` reports errors by line and column.
 
 ## Quickstart
 
-You need **macOS**, **Go 1.26 or newer**, the **macOS command line tools**, and **Chrome**. If the command line tools are missing, install them with `xcode-select --install`. The first run builds the standalone Flint executable.
+You need macOS, [Go 1.26 or newer](https://go.dev/dl/), Chrome, and the macOS command line tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/BrownJ3/flint-lang.git
@@ -27,44 +46,53 @@ cd flint-lang
 ./flint dev feedback
 ```
 
-1. Open [localhost:8787](http://127.0.0.1:8787/) and save a playtest session. It appears in **Saved sessions**.
-2. Change the **Record a session** heading in [feedback/browser.fl](feedback/browser.fl) and save the file. The page reloads with the new heading and your session stays in the list.
-3. Try the [required-field walkthrough](feedback/README.md#add-a-required-field) in a scratch copy to see a compile error and fix it in the running preview.
+Open [localhost:8787](http://127.0.0.1:8787/) and save a session. Then change the **Record a session** heading in [feedback/browser.fl](feedback/browser.fl) and save the file. The page reloads with the new heading, and your session is still there.
 
-If port 8787 is busy, run `FLINT_PORT=8790 ./flint dev feedback` and open [localhost:8790](http://127.0.0.1:8790/). Feedback is stored under `feedback/data/` by default.
+If port 8787 is busy, run `FLINT_PORT=8790 ./flint dev feedback` and open [localhost:8790](http://127.0.0.1:8790/).
 
-![Flint Feedback after the walkthrough. The new Device input appears alongside a saved session with a device and an older session with a fallback value.](docs/feedback-preview.png)
+### Start your own app
 
-## Try the compiler on Linux or Windows
+```sh
+./flint new my-app
+./flint dev my-app
+```
 
-The standalone server currently builds for macOS. To explore the compiler and its WebAssembly tests on Linux or Windows, clone this repository and run the JavaScript test suite with Node.js 24:
+| File | What goes in it |
+| --- | --- |
+| `browser.fl` | The page and its form events |
+| `server.fl` | Shared types, validation, and server functions |
+| `AGENTS.md` | The language reference |
+
+Run `./flint check my-app` to check it without starting the preview, and `./flint run my-app` to serve a fixed build.
+
+## Examples
+
+| App | What it shows | Run it |
+| --- | --- | --- |
+| [Hello](examples/hello) | A page calling a typed server function | `./flint dev examples/hello` |
+| [Feedback](feedback) | Typed forms, shared validation, live reload | `./flint dev feedback` |
+| [Issue Tracker](issues) | SQLite, search, filtering, edit conflicts | `./flint dev issues` |
+
+## Project status
+
+Flint is an early prototype. It serves apps on localhost and has been tested on Apple silicon with Chrome. It has no login or session support, so don't put an app on the public internet yet.
+
+The compiler's lexer, parser, type checker, and WebAssembly backend are written in Flint. A JavaScript compiler bootstraps them.
+
+<details>
+<summary><b>Try the compiler on Linux or Windows</b></summary>
+
+<br>
+
+The server only builds on macOS for now. With Node.js 24 you can still run the compiler and its WebAssembly tests:
 
 ```sh
 node --test compiler.test.js tests/*.test.js
 ```
 
-The same command works on macOS. The full-stack quickstart above uses Chrome for WebAssembly JavaScript Promise Integration.
+</details>
 
-## Build your own app
-
-```sh
-./flint new my-app
-FLINT_PORT=8791 ./flint dev my-app
-```
-
-Open [localhost:8791](http://127.0.0.1:8791/). The starter app has two source files. `browser.fl` builds the page and handles form events. `server.fl` defines shared types, validation, and storage-backed server functions. An `AGENTS.md` language reference comes with them. Run `./flint check my-app --json` to validate an edit without starting the preview, and `./flint run my-app` to serve a fixed build.
-
-| Example | What it shows |
-| --- | --- |
-| [Hello](examples/hello) | A page calling a typed server function |
-| [Feedback](feedback) | Typed forms, shared validation, and live reload |
-| [Issue Tracker](issues) | SQLite, filtering, and edit conflicts |
-
-## Project status
-
-Flint is an early prototype. The standalone runtime has been tested on Apple silicon with Chrome and serves apps on localhost. The compiler includes Flint-written lexer, parser, type checker, and WebAssembly backend stages.
-
-[Language](docs/language.md) · [Runtime](docs/runtime.md) · [Compiler and tests](docs/compiler.md) · [VS Code syntax highlighting](editors/vscode/README.md)
+There is also [syntax highlighting for VS Code](editors/vscode/README.md).
 
 ## License
 
