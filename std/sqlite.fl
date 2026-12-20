@@ -1,0 +1,8 @@
+// Record is the type supplied by import std.sqlite[Record].
+server extern fn new_id() -> String
+server extern fn utc_now() -> String
+server extern fn sqlite_exists(key: String) -> Bool
+server extern fn sqlite_save(key: String, record: Record) -> Bool
+server extern fn sqlite_query(sql: String) -> Array[Record]
+server extern fn sqlite_get(key: String) -> Array[Record]
+server extern fn sqlite_update(key: String, version_field: String, expected: String, record: Record) -> Bool

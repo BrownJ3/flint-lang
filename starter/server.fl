@@ -1,0 +1,33 @@
+import std.storage[Note]
+
+type NoteDraft { text: String }
+
+type Note {
+  id: String
+  created_at: String
+  draft: NoteDraft
+}
+
+choice NoteResult {
+  saved: Note
+  rejected: String
+  unavailable: String
+}
+
+server fn list_notes() -> Array[Note] {
+  storage_list(Note("", "", NoteDraft("")), "created_at", "")
+}
+
+server fn add_note(input: NoteDraft) -> NoteResult {
+  let text = trim(input.text)
+  if text == "" or length(text) > 280 {
+    return rejected("Enter a note from 1 to 280 characters.")
+  }
+
+  let id = new_id()
+  let note = Note(id, utc_now(), NoteDraft(text))
+  if storage_write(id, note) == false {
+    return unavailable("Could not save the note.")
+  }
+  saved(note)
+}

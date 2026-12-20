@@ -1,0 +1,89 @@
+import std.browser
+import std.form[IssueDraft]
+import std.collection[Issue]
+
+fn mount() -> Bool {
+  document_title("Flint Issues")
+  let main = element("app", "main", "", "")
+  element(main, "h1", "", "Issue tracker")
+
+  let layout = element(main, "div", "", "")
+  attribute(layout, "class", "layout")
+  let form_panel = panel(layout, "issue-form-panel")
+  let list_panel = panel(layout, "issue-list-panel")
+  element(list_panel, "h2", "", "Issues")
+  let filters = element(list_panel, "nav", "", "")
+  attribute(filters, "class", "issue-filters")
+  filter_link(filters, "/", "All issues", open_only() == false)
+  filter_link(filters, "?filter=open", "Open issues", open_only())
+  element(list_panel, "div", "issue-list", "")
+
+  let editing = query_text("edit")
+  let heading = if editing == "" { "New issue" } else { "Edit issue" }
+  element(form_panel, "h2", "", heading)
+  if editing != "" { link(form_panel, if open_only() { "?filter=open" } else { "/" }, "New issue") }
+  bind_form(form_panel, "issue", IssueDraftLabels("Title", "Details", "Closed"), "Save issue")
+
+  refresh_issues()
+  if editing == "" { return form_ready("issue") }
+  let version = element(form_panel, "input", "issue-version", "")
+  attribute(version, "type", "hidden")
+  let entries = get_issue(editing)
+  if array_count(entries) == 1 {
+    let issue = array_at(entries, 0)
+    attribute(version, "value", issue.updated_at)
+  }
+  collection_open("issue", entries, editing)
+}
+
+fn panel(parent: String, id: String) -> String {
+  let section = element(parent, "section", id, "")
+  attribute(section, "class", "panel details")
+  section
+}
+
+fn open_only() -> Bool {
+  query_text("filter") == "open"
+}
+
+fn filter_link(parent: String, href: String, label: String, current: Bool) -> Bool {
+  let anchor = element(parent, "a", "", label)
+  attribute(anchor, "href", href)
+  if current { return attribute(anchor, "aria-current", "page") }
+  true
+}
+
+fn refresh_issues() -> Bool {
+  let empty = if open_only() { "No open issues." } else { "No issues yet." }
+  collection_render("issue-list", list_issues(open_only()), empty)
+}
+
+fn collection_row(parent: String, issue: Issue) -> Bool {
+  let draft = issue.draft
+  let row = element(parent, "article", "", "")
+  let state = if draft.closed { "Closed" } else { "Open" }
+  element(row, "h3", "", draft.title)
+  element(row, "p", "", state)
+  if draft.details != "" { element(row, "p", "", draft.details) }
+  let filter = if open_only() { "&filter=open" } else { "" }
+  link(row, "?edit=" + issue.id + filter, "Edit " + draft.title)
+}
+
+fn submit_form(input: IssueDraft) -> Bool {
+  let editing = query_text("edit")
+  let version = if editing == "" { "" } else { text_value("issue-version") }
+  match save_issue(editing, version, input) {
+    saved(issue) {
+      if editing != "" { attribute("issue-version", "value", issue.updated_at) }
+      collection_after_save("issue", editing, issue)
+      refresh_issues()
+      form_message("issue", "Issue saved.")
+    }
+    rejected(error) { form_error("issue", error.field, error.message) }
+    unavailable(message) { form_message("issue", message) }
+  }
+}
+
+fn submit_failed() -> Bool {
+  form_message("issue", "Could not confirm the save. Reload to check the issue list.")
+}

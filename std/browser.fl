@@ -1,0 +1,65 @@
+extern fn document_title(title: String) -> Bool
+extern fn element(parent: String, tag: String, id: String, content: String) -> String
+extern fn attribute(id: String, name: String, value: String) -> Bool
+extern fn remove(id: String) -> Bool
+extern fn set_text(id: String, content: String) -> Bool
+extern fn text_value(id: String) -> String
+extern fn int_value(id: String, fallback: Int) -> Int
+extern fn checked_value(id: String) -> Bool
+extern fn focus_field(id: String) -> Bool
+extern fn clear_form(id: String) -> Bool
+extern fn disable(id: String, value: Bool) -> Bool
+extern fn move_first(parent: String, child: String) -> Bool
+extern fn on_submit(id: String, handler: String, failure: String) -> Bool
+extern fn local_date(iso: String) -> String
+
+// Form controls with their labels, accessible status, and submit wiring.
+fn form(parent: String, id: String) -> String {
+  let control = element(parent, "form", id, "")
+  attribute(control, "novalidate", "")
+  control
+}
+
+fn form_field(parent: String, id: String, caption: String, kind: String) -> String {
+  let label = element(parent, "label", "", caption)
+  attribute(label, "class", "device")
+  let input = element(label, "input", id, "")
+  attribute(input, "type", kind)
+  attribute(input, "name", id)
+  attribute(input, "aria-describedby", "status")
+  input
+}
+
+fn text_field(parent: String, id: String, caption: String) -> String {
+  form_field(parent, id, caption, "text")
+}
+
+fn number_field(parent: String, id: String, caption: String) -> String {
+  form_field(parent, id, caption, "number")
+}
+
+fn checkbox_field(parent: String, id: String, caption: String) -> String {
+  let label = element(parent, "label", "", "")
+  attribute(label, "class", "controls")
+  let input = element(label, "input", id, "")
+  attribute(input, "type", "checkbox")
+  attribute(input, "name", id)
+  element(label, "span", "", caption)
+  input
+}
+
+fn form_submit(parent: String, button_id: String, caption: String, handler: String, failure: String) -> Bool {
+  let button = element(parent, "button", button_id, caption)
+  attribute(button, "class", "primary")
+  attribute(button, "type", "submit")
+  disable(button, true)
+  let status = element(parent, "p", "status", "")
+  attribute(status, "role", "status")
+  on_submit(parent, handler, failure)
+}
+extern fn query_text(name: String) -> String
+
+fn link(parent: String, url: String, label: String) -> Bool {
+  let anchor = element(parent, "a", "", label)
+  attribute(anchor, "href", url)
+}

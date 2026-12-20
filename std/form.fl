@@ -1,0 +1,6 @@
+// Labels becomes a record of labels for the fields in std.form[Record].
+extern fn bind_form(parent: String, id: String, labels: Labels, button: String) -> Bool
+extern fn form_ready(id: String) -> Bool
+extern fn form_message(id: String, message: String) -> Bool
+extern fn form_error(id: String, field: String, message: String) -> Bool
+extern fn form_fill(id: String, input: Record) -> Bool

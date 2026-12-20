@@ -1,0 +1,395 @@
+// The host supplies syntax, symbol tables and diagnostic locations. Rules live here.
+extern fn node_kind(node: Int) -> String
+extern fn node_name(node: Int) -> String
+extern fn node_child(node: Int, member: String) -> Int
+extern fn node_group(node: Int, member: String) -> Int
+extern fn group_size(group: Int) -> Int
+extern fn group_item(group: Int, index: Int) -> Int
+extern fn fail_type(node: Int, message: String) -> Bool
+extern fn remember_propagation(node: Int, success: String, failure: String, target: String) -> Bool
+extern fn remember_type(node: Int, kind: String) -> Bool
+extern fn signature_type(name: String) -> String
+extern fn signature_parameters(name: String) -> Int
+extern fn parameter_type(parameter: Int) -> String
+extern fn argument_hint(name: String) -> String
+extern fn array_element(kind: String) -> String
+extern fn literal_type(node: Int) -> String
+extern fn literal_fits(node: Int) -> Bool
+extern fn hosted_types() -> Bool
+extern fn declared_type(kind: String) -> Bool
+extern fn record_fields(kind: String) -> Int
+extern fn choice_cases(kind: String) -> Int
+extern fn field_type(kind: String, field: String) -> String
+extern fn case_type(kind: String, tag: String) -> String
+extern fn function_result(scope: Int) -> String
+extern fn fresh_scope(scope: Int) -> Int
+extern fn local_type(scope: Int, name: String) -> String
+extern fn local_record(scope: Int, name: String) -> String
+extern fn local_mutable(scope: Int, name: String) -> Bool
+extern fn set_local(scope: Int, name: String, kind: String, record: String, mutable: Bool) -> Bool
+extern fn list_record(scope: Int, name: String) -> String
+extern fn list_lifetime(scope: Int, name: String) -> String
+extern fn set_frame_list(scope: Int, name: String, record: String) -> Bool
+extern fn loop_active(scope: Int, name: String) -> Bool
+extern fn activate_loop(scope: Int, name: String) -> Bool
+extern fn permitted_push(scope: Int, lifetime: String) -> Bool
+extern fn permits_frame_list(node: Int) -> Bool
+extern fn host_entry(name: String) -> Bool
+
+fn expect_type(node: Int, actual: String, expected: String) -> Bool {
+  if actual == expected { true }
+  else { fail_type(node, "Expected " + expected + ", got " + actual + ".") }
+}
+
+fn numeric(kind: String) -> Bool { kind == "Int" or kind == "Float" }
+
+fn check_declared(node: Int, kind: String) -> Bool {
+  let item = array_element(kind)
+  if hosted_types() and item != "" {
+    check_declared(node, item)
+  } else if numeric(kind) or kind == "Bool" or (hosted_types() and (kind == "String" or declared_type(kind))) {
+    true
+  } else {
+    fail_type(node, "Unknown or unavailable type " + kind + ".")
+  }
+}
+
+fn name_bound(scope: Int, name: String) -> Bool {
+  local_type(scope, name) != "" or local_record(scope, name) != "" or list_record(scope, name) != ""
+}
+
+fn bind_local(scope: Int, node: Int, kind: String, record: String, mutable: Bool) -> Bool {
+  let name = node_name(node)
+  if name_bound(scope, name) {
+    fail_type(node, "Duplicate name " + name + ".")
+  } else {
+    set_local(scope, name, kind, record, mutable)
+  }
+}
+
+fn check_block(group: Int, scope: Int, wants_value: Bool, at: Int) -> String {
+  let count = group_size(group)
+  if wants_value and count == 0 {
+    fail_type(at, "Add a final expression to return a value.")
+  }
+  var kind = ""
+  var index = 0
+  while index < count {
+    let statement = group_item(group, index)
+    if kind == "!return" { fail_type(statement, "Statement is unreachable after a return.") }
+    kind = check_node(statement, scope, wants_value and index == count - 1)
+    index = index + 1
+  }
+  kind
+}
+
+fn check_function(body: Int, params: Int, scope: Int, result: String, at: Int) -> Bool {
+  var index = 0
+  while index < group_size(params) {
+    let param = group_item(params, index)
+    bind_local(scope, param, parameter_type(param), "", false)
+    index = index + 1
+  }
+  let actual = check_block(body, scope, result != "", at)
+  if result != "" and actual != "!return" {
+    expect_type(group_item(body, group_size(body) - 1), actual, result)
+  } else { true }
+}
+
+fn check_args(args: Int, params: Int, scope: Int) -> Bool {
+  var index = 0
+  while index < group_size(args) {
+    let arg = group_item(args, index)
+    let expected = parameter_type(group_item(params, index))
+    expect_type(arg, check_node(arg, scope, true), expected)
+    index = index + 1
+  }
+  true
+}
+
+fn check_call(node: Int, scope: Int) -> String {
+  let name = node_name(node)
+  let args = node_group(node, "args")
+  if hosted_types() and (name == "array_count" or name == "array_at") {
+    let indexed = name == "array_at"
+    let arity = if indexed { 2 } else { 1 }
+    if group_size(args) != arity {
+      fail_type(node, "Wrong argument count for " + name + ".")
+    }
+    let item = array_element(check_node(group_item(args, 0), scope, true))
+    if item == "" { fail_type(node, "Expected an Array as the first argument.") }
+    if indexed {
+      let index = group_item(args, 1)
+      expect_type(index, check_node(index, scope, true), "Int")
+      item
+    } else { "Int" }
+  } else {
+    if host_entry(name) { fail_type(node, "The host calls init and frame.") }
+    let params = signature_parameters(name)
+    if params < 0 { fail_type(node, "Unknown function " + name + ".") }
+    if group_size(args) != group_size(params) {
+      fail_type(node, "Expected " + int_text(group_size(params)) + " arguments for " + name + argument_hint(name) + ", got " + int_text(group_size(args)) + ".")
+    }
+    check_args(args, params, scope)
+    signature_type(name)
+  }
+}
+
+fn check_binary(node: Int, scope: Int) -> String {
+  let left = node_child(node, "left")
+  let right = node_child(node, "right")
+  let a = check_node(left, scope, true)
+  let b = check_node(right, scope, true)
+  let op = node_name(node)
+  if op == "and" or op == "or" {
+    expect_type(left, a, "Bool")
+    expect_type(right, b, "Bool")
+    "Bool"
+  } else {
+    expect_type(node, b, a)
+    let equality = op == "==" or op == "!="
+    let ordered = op == "<" or op == ">" or op == "<=" or op == ">="
+    if a == "String" and op == "+" { "String" }
+    else if a == "String" and equality { "Bool" }
+    else {
+      if numeric(a) == false and a != "Bool" {
+        fail_type(node, "This operator needs numeric operands or matching scalars for equality.")
+      }
+      if a == "Bool" and equality == false { fail_type(node, "Only equality operators accept Bool.") }
+      if equality or ordered { "Bool" } else { a }
+    }
+  }
+}
+
+fn check_if(node: Int, scope: Int, wants_value: Bool) -> String {
+  let condition = node_child(node, "condition")
+  expect_type(condition, check_node(condition, scope, true), "Bool")
+  let otherwise = node_group(node, "no")
+  if wants_value and otherwise < 0 { fail_type(node, "Add an else branch when if returns a value.") }
+  let yes = check_block(node_group(node, "yes"), fresh_scope(scope), wants_value, node)
+  if otherwise < 0 {
+    if yes == "!return" { "" } else { yes }
+  } else {
+    let no = check_block(otherwise, fresh_scope(scope), wants_value, node)
+    if wants_value and yes != "!return" and no != "!return" { expect_type(node, no, yes) }
+    if yes == "!return" { no } else { yes }
+  }
+}
+
+fn seen_case(cases: Int, tag: String, before: Int) -> Bool {
+  var index = 0
+  var seen = false
+  while index < before and seen == false {
+    let arm = group_item(cases, index)
+    seen = node_name(node_child(arm, "tag")) == tag
+    index = index + 1
+  }
+  seen
+}
+
+fn check_match(node: Int, scope: Int, wants_value: Bool) -> String {
+  let subject = check_node(node_child(node, "value"), scope, true)
+  let declared = choice_cases(subject)
+  if declared < 0 { fail_type(node, "Match needs a choice value.") }
+  let arms = node_group(node, "cases")
+  var index = 0
+  var result = "!return"
+  var mismatch = -1
+  var other = ""
+  while index < group_size(arms) {
+    let arm = group_item(arms, index)
+    let tag = node_child(arm, "tag")
+    let name = node_name(tag)
+    let payload = case_type(subject, name)
+    if payload == "" { fail_type(tag, "Unknown case " + name + " for " + subject + ".") }
+    if seen_case(arms, name, index) { fail_type(tag, "Duplicate case " + name + ".") }
+    let inner = fresh_scope(scope)
+    bind_local(inner, node_child(arm, "binding"), payload, "", false)
+    let actual = check_block(node_group(arm, "body"), inner, wants_value, tag)
+    if actual != "!return" {
+      if result == "!return" { result = actual }
+      else if wants_value and actual != result and mismatch < 0 {
+        mismatch = tag
+        other = actual
+      }
+    }
+    index = index + 1
+  }
+  var missing = ""
+  index = 0
+  while index < group_size(declared) {
+    let name = node_name(group_item(declared, index))
+    if seen_case(arms, name, group_size(arms)) == false {
+      if missing == "" { missing = name } else { missing = missing + ", " + name }
+    }
+    index = index + 1
+  }
+  if missing != "" { fail_type(node, "Missing cases for " + subject + ": " + missing + ".") }
+  if mismatch >= 0 { expect_type(mismatch, other, result) }
+  result
+}
+
+fn lookup_list(node: Int, scope: Int) -> String {
+  let name = node_name(node)
+  let record = list_record(scope, name)
+  if record == "" or local_type(scope, name) != "" or local_record(scope, name) != "" {
+    fail_type(node, "Unknown list " + name + ".")
+  }
+  record
+}
+
+fn check_field(node: Int, scope: Int, write: Bool) -> String {
+  let name = node_name(node)
+  let member = node_child(node, "member")
+  var record = local_record(scope, name)
+  if record == "" and write == false and hosted_types() {
+    let kind = local_type(scope, name)
+    if record_fields(kind) >= 0 { record = kind }
+  }
+  if record == "" { fail_type(node, "Fields can only be accessed through an each item.") }
+  let kind = field_type(record, node_name(member))
+  if kind == "" { fail_type(member, "Unknown field " + node_name(member) + ".") }
+  kind
+}
+
+fn check_list_operation(node: Int, scope: Int, wants_value: Bool, kind: String) -> String {
+  let name = node_name(node)
+  if kind == "list" {
+    if wants_value or permits_frame_list(node) == false {
+      fail_type(node, "Declare a frame list directly inside each_frame.")
+    }
+    if local_type(scope, name) != "" or local_record(scope, name) != "" or list_record(scope, name) != "" {
+      fail_type(node, "Duplicate name " + name + ".")
+    }
+    set_frame_list(scope, name, node_name(node_child(node, "item")))
+    ""
+  } else if kind == "each" {
+    if wants_value { fail_type(node, "An each loop does not return a value.") }
+    let record = lookup_list(node, scope)
+    let inner = fresh_scope(scope)
+    bind_local(inner, node_child(node, "item"), "", record, false)
+    activate_loop(inner, name)
+    check_block(node_group(node, "body"), inner, false, node)
+    ""
+  } else {
+    let record = lookup_list(node, scope)
+    if permitted_push(scope, list_lifetime(scope, name)) == false {
+      fail_type(node, "Use push in init or each_frame.")
+    }
+    if loop_active(scope, name) { fail_type(node, "Cannot push to a list while iterating it.") }
+    let args = node_group(node, "args")
+    let fields = record_fields(record)
+    if group_size(args) != group_size(fields) { fail_type(node, "Pass one value for each record field.") }
+    let inner = fresh_scope(scope)
+    activate_loop(inner, name)
+    check_args(args, fields, inner)
+    "Bool"
+  }
+}
+
+fn check_propagation(node: Int, scope: Int) -> String {
+  let operand = check_node(node_child(node, "value"), scope, true)
+  let cases = choice_cases(operand)
+  if cases < 0 or group_size(cases) != 2 {
+    fail_type(node, "? needs a choice with a success case and one error case.")
+  }
+
+  let result = function_result(scope)
+  let destination = choice_cases(result)
+  if destination < 0 {
+    fail_type(node, "? needs a function that returns a choice.")
+  }
+
+  let success = group_item(cases, 0)
+  let failure = group_item(cases, 1)
+  let error = parameter_type(failure)
+  var target = ""
+  var index = 1
+  while index < group_size(destination) {
+    let candidate = group_item(destination, index)
+    if parameter_type(candidate) == error {
+      if target != "" { fail_type(node, "? has more than one matching error case in " + result + ".") }
+      target = node_name(candidate)
+    }
+    index = index + 1
+  }
+
+  if target == "" { fail_type(node, "Cannot propagate " + error + " into " + result + ".") }
+  remember_propagation(node, node_name(success), node_name(failure), target)
+  parameter_type(success)
+}
+
+fn check_value(node: Int, scope: Int, wants_value: Bool) -> String {
+  let kind = node_kind(node)
+  let name = node_name(node)
+  if kind == "propagate" { check_propagation(node, scope) }
+  else if kind == "return" {
+    let expected = function_result(scope)
+    if expected == "" { fail_type(node, "Return needs a function with a result type.") }
+    let value = node_child(node, "value")
+    let actual = check_node(value, scope, true)
+    if actual != "!return" { expect_type(value, actual, expected) }
+    "!return"
+  } else if kind == "call" { check_call(node, scope) }
+  else if kind == "binary" { check_binary(node, scope) }
+  else if kind == "if" { check_if(node, scope, wants_value) }
+  else if kind == "match" { check_match(node, scope, wants_value) }
+  else if kind == "list" or kind == "each" or kind == "push" { check_list_operation(node, scope, wants_value, kind) }
+  else if kind == "field" { check_field(node, scope, false) }
+  else if kind == "write" {
+    if wants_value { fail_type(node, "Add a final expression after the field assignment.") }
+    let field = check_field(node, scope, true)
+    expect_type(node_child(node, "member"), check_node(node_child(node, "value"), scope, true), field)
+    ""
+  } else if kind == "while" {
+    if wants_value { fail_type(node, "A while loop does not return a value.") }
+    let condition = node_child(node, "condition")
+    expect_type(condition, check_node(condition, scope, true), "Bool")
+    check_block(node_group(node, "body"), fresh_scope(scope), false, node)
+    ""
+  } else if kind == "assign" {
+    if name_bound(scope, name) == false {
+      fail_type(node, "Unknown variable " + name + ". Declare it with let or var.")
+    }
+    if local_mutable(scope, name) == false {
+      fail_type(node, "Cannot assign to immutable binding " + name + ".")
+    }
+    let value = check_node(node_child(node, "value"), scope, true)
+    if value != "!return" { expect_type(node, value, local_type(scope, name)) }
+    value
+  } else if kind == "let" or kind == "var" {
+    if name_bound(scope, name) { fail_type(node, "Duplicate name " + name + ".") }
+    let value = check_node(node_child(node, "value"), scope, true)
+    if value != "!return" { bind_local(scope, node, value, "", kind == "var") }
+    value
+  } else if kind == "read" {
+    if local_record(scope, name) != "" { fail_type(node, "Copy a scalar field instead of a list item.") }
+    let value = local_type(scope, name)
+    if value == "" { fail_type(node, "Unknown variable " + name + ".") }
+    value
+  } else if kind == "negate" {
+    let operand = node_child(node, "value")
+    if node_kind(operand) == "literal" and node_name(operand) == "2147483648" { "Int" }
+    else {
+      let value = check_node(operand, scope, true)
+      if numeric(value) == false { fail_type(node, "Negation needs a number.") }
+      value
+    }
+  } else if kind == "string" {
+    if hosted_types() == false { fail_type(node, "String literals need the hosted Flint runtime.") }
+    "String"
+  } else if kind == "literal" {
+    let value = literal_type(node)
+    if literal_fits(node) == false { fail_type(node, "Number is outside the range of " + value + ".") }
+    value
+  } else {
+    fail_type(node, "Unknown syntax node " + kind + ".")
+    ""
+  }
+}
+
+fn check_node(node: Int, scope: Int, wants_value: Bool) -> String {
+  let kind = check_value(node, scope, wants_value)
+  remember_type(node, kind)
+  kind
+}

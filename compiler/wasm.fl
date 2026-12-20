@@ -1,0 +1,602 @@
+// Output buffers and linker tables live in the host. Encoding and lowering live here.
+type FunctionInfo {
+  name: String
+  module: String
+  params: Array[String]
+  result: String
+  body: Int
+}
+
+type Slot {
+  index: Int
+  list: Int
+}
+
+type Column {
+  offset: Int
+  kind: String
+}
+
+type Variant {
+  tag: Int
+  payload: Int
+  ordinal: Int
+  kind: String
+}
+
+type Propagation {
+  tag: Int
+  success: Int
+  failure: Int
+  target: Int
+}
+
+extern fn propagation_info(node: Int) -> Propagation
+
+extern fn buffer() -> Int
+extern fn buffer_size(out: Int) -> Int
+extern fn byte(out: Int, value: Int) -> Bool
+extern fn append_buffer(out: Int, other: Int) -> Bool
+extern fn utf8(value: String) -> Int
+extern fn float64_bytes(out: Int, value: Float) -> Bool
+extern fn function_count() -> Int
+extern fn import_count() -> Int
+extern fn function_info(index: Int) -> FunctionInfo
+extern fn memory_size() -> Int
+extern fn node_kind(node: Int) -> String
+extern fn node_name(node: Int) -> String
+extern fn node_type(node: Int) -> String
+extern fn child(node: Int, field: String) -> Int
+extern fn group(node: Int, field: String) -> Int
+extern fn count(items: Int) -> Int
+extern fn item(items: Int, index: Int) -> Int
+extern fn scope_reset(index: Int) -> Int
+extern fn scope_child(scope: Int) -> Int
+extern fn slot_lookup(scope: Int, name: String) -> Slot
+extern fn slot_bind(scope: Int, name: String, index: Int, list: Int) -> Bool
+extern fn allocate_slot(kind: String) -> Int
+extern fn slot_types() -> Array[String]
+extern fn frame_list(node: Int) -> Int
+extern fn list_bind(scope: Int, name: String, list: Int) -> Bool
+extern fn list_lookup(scope: Int, name: String) -> Int
+extern fn list_offset(list: Int) -> Int
+extern fn list_capacity(list: Int) -> Int
+extern fn column_by_name(list: Int, name: String) -> Column
+extern fn column_by_index(list: Int, index: Int) -> Column
+extern fn function_index(name: String) -> Int
+extern fn intrinsic_index(name: String) -> Int
+extern fn array_index(name: String, kind: String) -> Int
+extern fn field_index(kind: String, name: String) -> Int
+extern fn choice_variant(kind: String, name: String) -> Variant
+extern fn literal_index(node: Int) -> Int
+extern fn literal_int(node: Int) -> Int
+extern fn literal_float(node: Int) -> Float
+extern fn emitter_error(message: String) -> Bool
+
+fn unsigned(out: Int, value: Int) -> Bool {
+  var rest = value
+  while rest >= 128 {
+    let quotient = rest / 128
+    byte(out, 128 + rest - quotient * 128)
+    rest = quotient
+  }
+  byte(out, rest)
+}
+
+fn signed(out: Int, value: Int) -> Bool {
+  var rest = value
+  var writing = true
+  while writing {
+    var quotient = rest / 128
+    var bits = rest - quotient * 128
+    if bits < 0 {
+      quotient = quotient - 1
+      bits = bits + 128
+    }
+    writing = (quotient == 0 and bits < 64 or quotient == -1 and bits >= 64) == false
+    if writing { byte(out, bits + 128) } else { byte(out, bits) }
+    rest = quotient
+  }
+  true
+}
+
+fn sized(out: Int, payload: Int) -> Bool {
+  unsigned(out, buffer_size(payload))
+  append_buffer(out, payload)
+}
+
+fn section(out: Int, id: Int, payload: Int) -> Bool {
+  byte(out, id)
+  sized(out, payload)
+}
+
+fn text(out: Int, name: String) -> Bool { sized(out, utf8(name)) }
+fn wasm_type(kind: String) -> Int { if kind == "Float" { 124 } else { 127 } }
+fn block_type(kind: String, wants_value: Bool) -> Int { if wants_value and kind != "!return" { wasm_type(kind) } else { 64 } }
+
+fn indexed(out: Int, opcode: Int, index: Int) -> Bool {
+  byte(out, opcode)
+  unsigned(out, index)
+}
+
+fn int_const(out: Int, value: Int) -> Bool {
+  byte(out, 65)
+  signed(out, value)
+}
+
+fn get(out: Int, index: Int) -> Bool { indexed(out, 32, index) }
+fn put(out: Int, index: Int) -> Bool { indexed(out, 33, index) }
+fn call(out: Int, index: Int) -> Bool { indexed(out, 16, index) }
+
+fn begin_if(out: Int, kind: String, wants_value: Bool) -> Bool {
+  byte(out, 4)
+  byte(out, block_type(kind, wants_value))
+}
+
+fn load_or_store(out: Int, opcode: Int) -> Bool {
+  byte(out, opcode)
+  byte(out, 2)
+  byte(out, 0)
+}
+
+fn emit_block(out: Int, items: Int, scope: Int, wants_value: Bool) -> Bool {
+  var index = 0
+  let size = count(items)
+  while index < size {
+    emit_node(out, item(items, index), scope, wants_value and index == size - 1)
+    index = index + 1
+  }
+  true
+}
+
+fn emit_count(out: Int, list: Int) -> Bool {
+  int_const(out, list_offset(list))
+  load_or_store(out, 40)
+}
+
+fn zero_count(out: Int, list: Int) -> Bool {
+  int_const(out, list_offset(list))
+  int_const(out, 0)
+  load_or_store(out, 54)
+}
+
+fn increment_slot(out: Int, slot: Int) -> Bool {
+  get(out, slot)
+  int_const(out, 1)
+  byte(out, 106)
+  put(out, slot)
+}
+
+fn begin_loop(out: Int) -> Bool {
+  byte(out, 2)
+  byte(out, 64)
+  byte(out, 3)
+  byte(out, 64)
+}
+
+fn end_loop(out: Int) -> Bool {
+  indexed(out, 12, 0)
+  byte(out, 11)
+  byte(out, 11)
+}
+
+fn emit_while(out: Int, node: Int, scope: Int) -> Bool {
+  begin_loop(out)
+  emit_node(out, child(node, "condition"), scope, true)
+  byte(out, 69)
+  indexed(out, 13, 1)
+  emit_block(out, group(node, "body"), scope_child(scope), false)
+  end_loop(out)
+}
+
+fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
+  let list = list_lookup(scope, node_name(node))
+  let slot = allocate_slot("Int")
+  let inside = scope_child(scope)
+  slot_bind(inside, node_name(child(node, "item")), slot, list)
+  int_const(out, 0)
+  put(out, slot)
+  begin_loop(out)
+  get(out, slot)
+  emit_count(out, list)
+  byte(out, 78)
+  indexed(out, 13, 1)
+  emit_block(out, group(node, "body"), inside, false)
+  increment_slot(out, slot)
+  end_loop(out)
+}
+
+fn emit_address(out: Int, column: Column, slot: Int) -> Bool {
+  int_const(out, column.offset)
+  get(out, slot)
+  int_const(out, 4)
+  byte(out, 108)
+  byte(out, 106)
+}
+
+fn emit_store(out: Int, column: Column) -> Bool {
+  if column.kind == "Float" {
+    byte(out, 182)
+    load_or_store(out, 56)
+  } else { load_or_store(out, 54) }
+}
+
+fn emit_field(out: Int, node: Int, scope: Int) -> Bool {
+  let slot = slot_lookup(scope, node_name(node))
+  let name = node_name(child(node, "member"))
+  if slot.list < 0 {
+    get(out, slot.index)
+    call(out, field_index(slot_kind(scope, node_name(node)), name))
+  } else {
+    let column = column_by_name(slot.list, name)
+    emit_address(out, column, slot.index)
+    if column.kind == "Float" {
+      load_or_store(out, 42)
+      byte(out, 187)
+    } else { load_or_store(out, 40) }
+  }
+}
+
+extern fn slot_kind(scope: Int, name: String) -> String
+
+fn emit_write(out: Int, node: Int, scope: Int) -> Bool {
+  let slot = slot_lookup(scope, node_name(node))
+  let column = column_by_name(slot.list, node_name(child(node, "member")))
+  emit_address(out, column, slot.index)
+  emit_node(out, child(node, "value"), scope, true)
+  emit_store(out, column)
+}
+
+fn emit_push(out: Int, node: Int, scope: Int) -> Bool {
+  let list = list_lookup(scope, node_name(node))
+  let slot = allocate_slot("Int")
+  emit_count(out, list)
+  put(out, slot)
+  get(out, slot)
+  int_const(out, list_capacity(list))
+  byte(out, 72)
+  begin_if(out, "Bool", true)
+  let args = group(node, "args")
+  var index = 0
+  while index < count(args) {
+    let column = column_by_index(list, index)
+    emit_address(out, column, slot)
+    emit_node(out, item(args, index), scope, true)
+    emit_store(out, column)
+    index = index + 1
+  }
+  int_const(out, list_offset(list))
+  get(out, slot)
+  int_const(out, 1)
+  byte(out, 106)
+  load_or_store(out, 54)
+  int_const(out, 1)
+  byte(out, 5)
+  int_const(out, 0)
+  byte(out, 11)
+}
+
+fn binary_opcode(op: String, decimal: Bool) -> Int {
+  if op == "==" { if decimal { 97 } else { 70 } }
+  else if op == "!=" { if decimal { 98 } else { 71 } }
+  else if op == "<" { if decimal { 99 } else { 72 } }
+  else if op == ">" { if decimal { 100 } else { 74 } }
+  else if op == "<=" { if decimal { 101 } else { 76 } }
+  else if op == ">=" { if decimal { 102 } else { 78 } }
+  else if op == "+" { if decimal { 160 } else { 106 } }
+  else if op == "-" { if decimal { 161 } else { 107 } }
+  else if op == "*" { if decimal { 162 } else { 108 } }
+  else { if decimal { 163 } else { 109 } }
+}
+
+fn emit_binary(out: Int, node: Int, scope: Int) -> Bool {
+  let left = child(node, "left")
+  let right = child(node, "right")
+  let op = node_name(node)
+  emit_node(out, left, scope, true)
+  if op == "and" {
+    begin_if(out, "Bool", true)
+    emit_node(out, right, scope, true)
+    byte(out, 5)
+    int_const(out, 0)
+    byte(out, 11)
+  } else if op == "or" {
+    begin_if(out, "Bool", true)
+    int_const(out, 1)
+    byte(out, 5)
+    emit_node(out, right, scope, true)
+    byte(out, 11)
+  } else {
+    let kind = node_type(left)
+    emit_node(out, right, scope, true)
+    if kind == "String" and op == "+" { call(out, intrinsic_index("concat")) }
+    else { byte(out, binary_opcode(op, kind == "Float")) }
+  }
+}
+
+fn emit_call(out: Int, node: Int, scope: Int) -> Bool {
+  let args = group(node, "args")
+  var index = 0
+  while index < count(args) {
+    emit_node(out, item(args, index), scope, true)
+    index = index + 1
+  }
+  let name = node_name(node)
+  if name == "array_count" or name == "array_at" {
+    call(out, array_index(name, node_type(item(args, 0))))
+  } else { call(out, function_index(name)) }
+}
+
+fn emit_if(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
+  emit_node(out, child(node, "condition"), scope, true)
+  begin_if(out, node_type(node), wants_value)
+  emit_block(out, group(node, "yes"), scope_child(scope), wants_value)
+  let alternate = group(node, "no")
+  if alternate >= 0 {
+    byte(out, 5)
+    emit_block(out, alternate, scope_child(scope), wants_value)
+  }
+  byte(out, 11)
+  if node_type(node) == "!return" { byte(out, 0) }
+  true
+}
+
+fn emit_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
+  let subject = child(node, "value")
+  emit_node(out, subject, scope, true)
+  let tag_slot = allocate_slot("Int")
+  put(out, tag_slot)
+  let cases = group(node, "cases")
+  let size = count(cases)
+  var index = 0
+  while index < size {
+    let arm = item(cases, index)
+    let variant = choice_variant(node_type(subject), node_name(child(arm, "tag")))
+    let payload = allocate_slot(variant.kind)
+    let inside = scope_child(scope)
+    slot_bind(inside, node_name(child(arm, "binding")), payload, -1)
+    if index < size - 1 {
+      get(out, tag_slot)
+      call(out, variant.tag)
+      int_const(out, variant.ordinal)
+      byte(out, 70)
+      begin_if(out, node_type(node), wants_value)
+    }
+    get(out, tag_slot)
+    call(out, variant.payload)
+    put(out, payload)
+    emit_block(out, group(arm, "body"), inside, wants_value)
+    if index < size - 1 { byte(out, 5) }
+    index = index + 1
+  }
+  index = 1
+  while index < size {
+    byte(out, 11)
+    index = index + 1
+  }
+  if node_type(node) == "!return" { byte(out, 0) }
+  true
+}
+
+fn emit_assign(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
+  let value = child(node, "value")
+  let name = node_name(node)
+  emit_node(out, value, scope, true)
+  if node_type(value) == "!return" {
+    true
+  } else {
+    let existing = slot_lookup(scope, name)
+    var index = existing.index
+    if index < 0 {
+      let kind = node_type(value)
+      index = allocate_slot(kind)
+      slot_bind(scope, name, index, -1)
+    }
+    if wants_value { indexed(out, 34, index) } else { put(out, index) }
+  }
+}
+
+fn emit_negate(out: Int, node: Int, scope: Int) -> Bool {
+  let value = child(node, "value")
+  if node_kind(value) == "literal" and node_name(value) == "2147483648" {
+    int_const(out, -2147483648)
+  } else if node_type(value) == "Float" {
+    emit_node(out, value, scope, true)
+    byte(out, 154)
+  } else {
+    int_const(out, 0)
+    emit_node(out, value, scope, true)
+    byte(out, 107)
+  }
+}
+
+fn emit_propagation(out: Int, node: Int, scope: Int) -> Bool {
+  emit_node(out, child(node, "value"), scope, true)
+  let slot = allocate_slot("Int")
+  let plan = propagation_info(node)
+  put(out, slot)
+
+  get(out, slot)
+  call(out, plan.tag)
+  byte(out, 69)
+  begin_if(out, node_type(node), true)
+  get(out, slot)
+  call(out, plan.success)
+  byte(out, 5)
+  get(out, slot)
+  call(out, plan.failure)
+  call(out, plan.target)
+  byte(out, 15)
+  byte(out, 11)
+}
+
+fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
+  let kind = node_kind(node)
+  if kind == "string" {
+    int_const(out, literal_index(node))
+    call(out, intrinsic_index("literal"))
+  } else if kind == "literal" {
+    if node_type(node) == "Float" {
+      byte(out, 68)
+      float64_bytes(out, literal_float(node))
+    } else { int_const(out, literal_int(node)) }
+  } else if kind == "read" {
+    let slot = slot_lookup(scope, node_name(node))
+    get(out, slot.index)
+  } else if kind == "field" { emit_field(out, node, scope) }
+  else if kind == "push" { emit_push(out, node, scope) }
+  else if kind == "negate" { emit_negate(out, node, scope) }
+  else if kind == "binary" { emit_binary(out, node, scope) }
+  else if kind == "call" { emit_call(out, node, scope) }
+  else if kind == "propagate" { emit_propagation(out, node, scope) }
+  else { emitter_error("No WebAssembly lowering for " + kind + ".") }
+}
+
+fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
+  let kind = node_kind(node)
+  if kind == "return" {
+    emit_node(out, child(node, "value"), scope, true)
+    byte(out, 15)
+  } else if kind == "if" { emit_if(out, node, scope, wants_value) }
+  else if kind == "match" { emit_match(out, node, scope, wants_value) }
+  else if kind == "assign" or kind == "let" or kind == "var" { emit_assign(out, node, scope, wants_value) }
+  else if kind == "while" { emit_while(out, node, scope) }
+  else if kind == "each" { emit_each(out, node, scope) }
+  else if kind == "write" { emit_write(out, node, scope) }
+  else if kind == "list" {
+    let list = frame_list(node)
+    list_bind(scope, node_name(node), list)
+    zero_count(out, list)
+  } else {
+    emit_value(out, node, scope)
+    if wants_value == false { byte(out, 26) }
+    true
+  }
+}
+
+fn function_body(index: Int, info: FunctionInfo) -> Int {
+  let scope = scope_reset(index)
+  let code = buffer()
+  emit_block(code, info.body, scope, info.result != "")
+  if info.result == "" {
+    var cursor = 0
+    while cursor < count(info.body) {
+      let allocation = frame_list(item(info.body, cursor))
+      if allocation >= 0 { zero_count(code, allocation) }
+      cursor = cursor + 1
+    }
+  }
+  byte(code, 11)
+  let body = buffer()
+  let locals = slot_types()
+  unsigned(body, array_count(locals))
+  var cursor = 0
+  while cursor < array_count(locals) {
+    byte(body, 1)
+    byte(body, wasm_type(array_at(locals, cursor)))
+    cursor = cursor + 1
+  }
+  append_buffer(body, code)
+  body
+}
+
+fn function_type(out: Int, info: FunctionInfo) -> Bool {
+  let params = info.params
+  byte(out, 96)
+  unsigned(out, array_count(params))
+  var index = 0
+  while index < array_count(params) {
+    byte(out, wasm_type(array_at(params, index)))
+    index = index + 1
+  }
+  if info.result == "" { byte(out, 0) }
+  else {
+    byte(out, 1)
+    byte(out, wasm_type(info.result))
+  }
+}
+
+fn emit_module() -> Int {
+  let module = buffer()
+  byte(module, 0)
+  byte(module, 97)
+  byte(module, 115)
+  byte(module, 109)
+  byte(module, 1)
+  byte(module, 0)
+  byte(module, 0)
+  byte(module, 0)
+
+  let total = function_count()
+  let imports = import_count()
+  let defined = total - imports
+  let types = buffer()
+  unsigned(types, total)
+  var index = 0
+  while index < total {
+    function_type(types, function_info(index))
+    index = index + 1
+  }
+  section(module, 1, types)
+
+  if imports > 0 {
+    let table = buffer()
+    unsigned(table, imports)
+    index = 0
+    while index < imports {
+      let info = function_info(index)
+      text(table, info.module)
+      text(table, info.name)
+      byte(table, 0)
+      unsigned(table, index)
+      index = index + 1
+    }
+    section(module, 2, table)
+  }
+
+  let functions = buffer()
+  unsigned(functions, defined)
+  index = imports
+  while index < total {
+    unsigned(functions, index)
+    index = index + 1
+  }
+  section(module, 3, functions)
+
+  let size = memory_size()
+  if size > 0 {
+    let memory = buffer()
+    byte(memory, 1)
+    byte(memory, 0)
+    unsigned(memory, (size + 65535) / 65536)
+    section(module, 5, memory)
+  }
+
+  let exports = buffer()
+  let extra = if size > 0 { 1 } else { 0 }
+  unsigned(exports, defined + extra)
+  index = imports
+  while index < total {
+    let info = function_info(index)
+    text(exports, info.name)
+    byte(exports, 0)
+    unsigned(exports, index)
+    index = index + 1
+  }
+  if size > 0 {
+    text(exports, "memory")
+    byte(exports, 2)
+    byte(exports, 0)
+  }
+  section(module, 7, exports)
+
+  let code = buffer()
+  unsigned(code, defined)
+  index = imports
+  while index < total {
+    sized(code, function_body(index, function_info(index)))
+    index = index + 1
+  }
+  section(module, 10, code)
+  module
+}

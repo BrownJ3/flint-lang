@@ -1,0 +1,9 @@
+import std.browser
+
+fn mount() -> Bool {
+  document_title("Hello Flint")
+  let message = greet("Flint")
+  let main = element("app", "main", "", "")
+  element(main, "h1", "", message)
+  true
+}

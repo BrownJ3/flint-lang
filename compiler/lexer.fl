@@ -1,0 +1,134 @@
+// The seed compiler builds this scanner. The host only reads source and collects tokens.
+extern fn source_line_count() -> Int
+extern fn source_line_length(line: Int) -> Int
+extern fn source_code(line: Int, offset: Int) -> Int
+extern fn source_text(line: Int, first: Int, last: Int) -> String
+extern fn emit_token(kind: String, line: Int, first: Int, last: Int) -> Bool
+
+fn between(value: Int, low: Int, high: Int) -> Bool {
+  value >= low and value <= high
+}
+
+fn digit(code: Int) -> Bool { between(code, 48, 57) }
+
+fn letter(code: Int) -> Bool {
+  between(code, 65, 90) or between(code, 97, 122) or code == 95
+}
+
+fn word_code(code: Int) -> Bool { letter(code) or digit(code) }
+
+fn keyword(word: String) -> Bool {
+  let declarations = word == "import" or word == "fn" or word == "def" or word == "type" or word == "extern" or word == "server" or word == "let" or word == "var"
+  let flow = word == "if" or word == "else" or word == "end" or word == "while" or word == "do" or word == "return"
+  let logic = word == "true" or word == "false" or word == "and" or word == "or"
+  declarations or flow or logic or word == "game" or word == "each_frame" or word == "choice" or word == "match"
+}
+
+fn hex_digit(code: Int) -> Bool {
+  digit(code) or between(code, 65, 70) or between(code, 97, 102)
+}
+
+fn escape_end(line: Int, offset: Int) -> Int {
+  let code = source_code(line, offset)
+  if code == 117 {
+    var next = offset + 1
+    let limit = next + 4
+    while next < limit and hex_digit(source_code(line, next)) { next = next + 1 }
+    if next == limit { next } else { -1 }
+  } else {
+    let punctuation = code == 34 or code == 92 or code == 47
+    let control = code == 98 or code == 102 or code == 110 or code == 114 or code == 116
+    if punctuation or control { offset + 1 } else { -1 }
+  }
+}
+
+fn string_end(line: Int, first: Int) -> Int {
+  var next = first + 1
+  var result = first
+  var scanning = true
+  while scanning {
+    let code = source_code(line, next)
+    if code == 34 {
+      result = next + 1
+      scanning = false
+    } else if code < 32 {
+      scanning = false
+    } else if code == 92 {
+      next = escape_end(line, next + 1)
+      if next < 0 { scanning = false }
+    } else {
+      next = next + 1
+    }
+  }
+  result
+}
+
+fn number_end(line: Int, first: Int) -> Int {
+  var next = first + 1
+  while digit(source_code(line, next)) { next = next + 1 }
+  if source_code(line, next) == 46 and digit(source_code(line, next + 1)) {
+    next = next + 2
+    while digit(source_code(line, next)) { next = next + 1 }
+  }
+  next
+}
+
+fn paired_symbol(first: Int, second: Int) -> Bool {
+  let equality_suffix = second == 61 and (first == 61 or first == 33 or first == 60 or first == 62)
+  (first == 45 and second == 62) or equality_suffix
+}
+
+fn single_symbol(code: Int) -> Bool {
+  let ranges = between(code, 40, 47) or between(code, 60, 63) or between(code, 123, 125)
+  ranges or code == 58 or code == 91 or code == 93
+}
+
+fn starts_comment(code: Int, next: Int) -> Bool {
+  code == 35 or (code == 47 and next == 47)
+}
+
+fn scan_line(line: Int) -> Bool {
+  var offset = 0
+  let length = source_line_length(line)
+  while offset < length {
+    let first = offset
+    let code = source_code(line, first)
+    let next = source_code(line, first + 1)
+    if code == 32 or code == 9 { offset = first + 1 }
+    else if starts_comment(code, next) { offset = length }
+    else if code == 34 {
+      offset = string_end(line, first)
+      if offset != first { emit_token("string", line, first, offset) }
+    } else if digit(code) {
+      offset = number_end(line, first)
+      emit_token("number", line, first, offset)
+    } else if letter(code) {
+      offset = first + 1
+      while word_code(source_code(line, offset)) { offset = offset + 1 }
+      let word = source_text(line, first, offset)
+      let kind = if keyword(word) { word } else { "name" }
+      emit_token(kind, line, first, offset)
+    } else if paired_symbol(code, next) {
+      offset = first + 2
+      emit_token(source_text(line, first, offset), line, first, offset)
+    } else if single_symbol(code) {
+      offset = first + 1
+      emit_token(source_text(line, first, offset), line, first, offset)
+    }
+    if offset == first {
+      emit_token("invalid", line, first, first + 1)
+      offset = length
+    }
+  }
+  emit_token("newline", line, length, length)
+}
+
+fn tokenize() -> Bool {
+  let count = source_line_count()
+  var line = 0
+  while line < count {
+    scan_line(line)
+    line = line + 1
+  }
+  emit_token("eof", count, 0, 0)
+}

@@ -1,0 +1,3 @@
+server fn greet(name: String) -> String {
+  "Hello, " + trim(name) + "!"
+}

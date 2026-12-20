@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · Flint</title>
+<link rel="stylesheet" href="/_flint/style.css">
+<body>
+<main class="source-page">
+  <header><a href="/">← Back to the app</a><nav aria-label="Source files"><a href="/source/browser">Browser code</a> · <a href="/source/server">Server contract</a></nav></header>
+  <h1>{{.Title}}</h1>
+  <p class="intro">{{.Description}}</p>
+  <div class="source-panel panel">
+    <div class="bar"><strong>{{.File}}</strong><a href="{{.Raw}}">Plain text</a></div>
+    <pre class="source-code" tabindex="0" aria-label="{{.File}} source"><code>{{range .Lines}}<span class="source-line"><span class="source-number" aria-hidden="true">{{.Number}}</span>{{range .Segments}}{{if .Tone}}<span class="fl-{{.Tone}}">{{.Text}}</span>{{else}}{{.Text}}{{end}}{{end}}</span>
+{{end}}</code></pre>
+  </div>
+</main>
+</body>
+</html>

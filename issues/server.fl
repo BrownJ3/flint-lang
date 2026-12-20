@@ -1,0 +1,62 @@
+import std.sqlite[Issue]
+
+type IssueDraft {
+  title: String
+  details: String
+  closed: Bool
+}
+
+type Issue {
+  id: String
+  updated_at: String
+  draft: IssueDraft
+}
+
+type IssueError {
+  field: String
+  message: String
+}
+
+choice SaveResult {
+  saved: Issue
+  rejected: IssueError
+  unavailable: String
+}
+
+server fn list_issues(open_only: Bool) -> Array[Issue] {
+  let order = " ORDER BY json_extract(record, '$.updated_at') DESC, id"
+  let filter = if open_only { " WHERE json_extract(record, '$.draft.closed') = 0" } else { "" }
+  sqlite_query("SELECT record FROM records" + filter + order)
+}
+
+server fn get_issue(id: String) -> Array[Issue] {
+  sqlite_get(id)
+}
+
+server fn save_issue(id: String, version: String, input: IssueDraft) -> SaveResult {
+  let title = trim(input.title)
+  let details = trim(input.details)
+
+  if title == "" or length(title) > 100 {
+    return rejected(IssueError("title", "Enter a title from 1 to 100 characters."))
+  }
+
+  if length(details) > 500 {
+    return rejected(IssueError("details", "Use at most 500 characters for details."))
+  }
+
+  let key = if id == "" { new_id() } else { id }
+  let issue = Issue(key, utc_now(), IssueDraft(title, details, input.closed))
+
+  if id != "" {
+    if sqlite_update(key, "updated_at", version, issue) == false {
+      return unavailable("This issue changed. Reload it before saving again.")
+    }
+    return saved(issue)
+  }
+
+  if sqlite_save(key, issue) == false {
+    return unavailable("Could not save the issue.")
+  }
+  saved(issue)
+}

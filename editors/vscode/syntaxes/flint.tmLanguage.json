@@ -1,0 +1,57 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Flint",
+  "scopeName": "source.flint",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "name": "keyword.control.flint", "match": "\\b(?:import|if|else|while|return|match|each_frame|do|end)\\b" },
+    { "name": "storage.modifier.flint", "match": "\\b(?:server|extern|game|let|var)\\b" },
+    { "name": "keyword.operator.logical.flint", "match": "\\b(?:and|or)\\b" },
+    { "name": "constant.language.boolean.flint", "match": "\\b(?:true|false)\\b" },
+    { "name": "constant.numeric.flint", "match": "(?<![A-Za-z0-9_])[0-9]+(?:\\.[0-9]+)?" },
+    { "name": "support.type.flint", "match": "\\b(?:Int|Float|Bool|String|Array|List)\\b" },
+    { "name": "entity.name.type.flint", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" },
+    { "name": "entity.name.function.call.flint", "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*\\()" },
+    { "name": "keyword.operator.flint", "match": "->|==|!=|<=|>=|[+*/=<>?-]" },
+    { "name": "punctuation.separator.flint", "match": "[:,.|]" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.flint", "match": "//.*$" },
+        { "name": "comment.line.number-sign.flint", "match": "#.*$" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.flint",
+      "begin": "\"",
+      "end": "\"|$",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.flint" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.flint" } },
+      "patterns": [
+        { "name": "constant.character.escape.flint", "match": "\\\\(?:[\"\\\\/bfnrt]|u[0-9A-Fa-f]{4})" },
+        { "name": "invalid.illegal.escape.flint", "match": "\\\\." }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn|def)\\b([ \\t]+)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.flint" },
+            "3": { "name": "entity.name.function.flint" }
+          }
+        },
+        {
+          "match": "\\b(type|choice)\\b([ \\t]+)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.flint" },
+            "3": { "name": "entity.name.type.flint" }
+          }
+        }
+      ]
+    }
+  }
+}

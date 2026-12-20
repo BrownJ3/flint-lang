@@ -1,0 +1,79 @@
+import std.storage[SavedSubmission]
+
+type Submission {
+  name: String
+  build: String
+  rating: Int
+  minutes: Int
+  would_return: Bool
+}
+
+type SavedSubmission {
+  id: String
+  saved_at: String
+  submission: Submission
+}
+
+type FeedbackError {
+  field: String
+  message: String
+}
+
+choice Validation {
+  valid: Submission
+  invalid: FeedbackError
+}
+
+choice SubmitResult {
+  saved: SavedSubmission
+  rejected: FeedbackError
+  unavailable: String
+}
+
+fn validate(input: Submission) -> Validation {
+  let name = trim(input.name)
+  let build = trim(input.build)
+
+  if name == "" {
+    return invalid(FeedbackError("name", "Enter your name."))
+  }
+
+  if length(name) > 80 {
+    return invalid(FeedbackError("name", "Use at most 80 characters for your name."))
+  }
+
+  if build == "" {
+    return invalid(FeedbackError("build", "Enter the build you tested."))
+  }
+
+  if length(build) > 80 {
+    return invalid(FeedbackError("build", "Use at most 80 characters for the build."))
+  }
+
+  if input.rating < 1 or input.rating > 5 {
+    return invalid(FeedbackError("rating", "Enter a rating from 1 to 5."))
+  }
+
+  if input.minutes < 1 or input.minutes > 480 {
+    return invalid(FeedbackError("minutes", "Enter a session length from 1 to 480 minutes."))
+  }
+
+  valid(Submission(name, build, input.rating, input.minutes, input.would_return))
+}
+
+server fn submit(input: Submission) -> SubmitResult {
+  let clean = validate(input)?
+
+  let id = new_id()
+  let entry = SavedSubmission(id, utc_now(), clean)
+  if storage_write(id, entry) == false {
+    return unavailable("Could not save the submission.")
+  }
+
+  saved(entry)
+}
+
+server fn list_sessions() -> Array[SavedSubmission] {
+  let older = SavedSubmission("", "", Submission("", "", 0, 0, false))
+  storage_list(older, "saved_at", "savedAt")
+}

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+binary="$root/bin/flint"
+if [ ! -x "$binary" ]; then
+    if [ "$(uname -s)" != Darwin ]; then
+        echo 'This standalone Flint build currently requires macOS.' >&2
+        exit 1
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+        echo 'Build Flint with Go and the macOS command line tools, or use a prebuilt bin/flint.' >&2
+        exit 1
+    fi
+    (cd "$root" && mkdir -p bin && go build -trimpath -o bin/flint .)
+fi
+exec "$binary" "$@"

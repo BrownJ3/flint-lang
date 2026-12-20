@@ -1,0 +1,6 @@
+// Record is the type supplied by import std.storage[Record].
+server extern fn new_id() -> String
+server extern fn utc_now() -> String
+server extern fn storage_write(key: String, record: Record) -> Bool
+server extern fn storage_list(defaults: Record, sort_field: String, legacy_sort_field: String) -> Array[Record]
+server extern fn storage_exists(key: String) -> Bool

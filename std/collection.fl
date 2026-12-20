@@ -1,0 +1,38 @@
+// Record has an id and a draft matching the record bound by std.form.
+fn collection_render(parent: String, entries: Array[Record], empty_message: String) -> Bool {
+  set_text(parent, "")
+  if array_count(entries) == 0 {
+    element(parent, "p", "", empty_message)
+    return true
+  }
+
+  var index = 0
+  while index < array_count(entries) {
+    if collection_row(parent, array_at(entries, index)) == false {
+      return false
+    }
+    index = index + 1
+  }
+  true
+}
+
+fn collection_open(form: String, entries: Array[Record], edit_id: String) -> Bool {
+  if edit_id == "" { return form_ready(form) }
+
+  var index = 0
+  while index < array_count(entries) {
+    let entry = array_at(entries, index)
+    if entry.id == edit_id {
+      form_fill(form, entry.draft)
+      return form_ready(form)
+    }
+    index = index + 1
+  }
+
+  form_message(form, "That item no longer exists.")
+}
+
+fn collection_after_save(form: String, edit_id: String, entry: Record) -> Bool {
+  if edit_id == "" { return clear_form(form) }
+  form_fill(form, entry.draft)
+}

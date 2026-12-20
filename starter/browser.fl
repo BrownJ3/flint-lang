@@ -1,0 +1,35 @@
+import std.browser
+import std.form[NoteDraft]
+import std.collection[Note]
+
+fn mount() -> Bool {
+  document_title("Notes")
+  let main = element("app", "main", "", "")
+  element(main, "h1", "", "Notes")
+  bind_form(main, "note", NoteDraftLabels("Note"), "Save note")
+  element(main, "div", "notes", "")
+  refresh_notes()
+  form_ready("note")
+}
+
+fn refresh_notes() -> Bool {
+  collection_render("notes", list_notes(), "No notes yet.")
+}
+
+fn collection_row(parent: String, note: Note) -> Bool {
+  let draft = note.draft
+  element(parent, "p", "", draft.text)
+  true
+}
+
+fn submit_form(input: NoteDraft) -> Bool {
+  match add_note(input) {
+    saved(note) {
+      collection_after_save("note", "", note)
+      refresh_notes()
+      form_message("note", "Note saved.")
+    }
+    rejected(message) { form_error("note", "text", message) }
+    unavailable(message) { form_message("note", message) }
+  }
+}

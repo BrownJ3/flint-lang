@@ -1,0 +1,30 @@
+{
+  "name": "flint-language",
+  "displayName": "Flint Language",
+  "description": "Syntax highlighting and a file icon for Flint.",
+  "version": "0.1.2",
+  "publisher": "flint-lang",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "flint",
+        "aliases": ["Flint", "flint"],
+        "extensions": [".fl"],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/flint-light.svg",
+          "dark": "./icons/flint-dark.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "flint",
+        "scopeName": "source.flint",
+        "path": "./syntaxes/flint.tmLanguage.json"
+      }
+    ]
+  }
+}

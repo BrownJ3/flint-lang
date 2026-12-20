@@ -1,0 +1,356 @@
+// Requires expressions.fl. JavaScript only supplies tokens and stores AST nodes.
+extern fn token_value(cursor: Int) -> String
+extern fn require_kind(cursor: Int, kind: String, description: String) -> Int
+extern fn syntax_error(cursor: Int, message: String) -> Int
+extern fn sequence() -> Int
+extern fn append_node(list: Int, node: Int) -> Bool
+extern fn syntax(kind: String, cursor: Int, a: Int, b: Int, c: Int) -> Int
+extern fn parameter(cursor: Int, kind: String) -> Int
+extern fn function_node(cursor: Int, params: Int, kind: String, server_token: Int, body: Int, opening: Int, closing: Int) -> Int
+extern fn add_declaration(kind: String, node: Int) -> Bool
+
+type ParsedType {
+  name: String
+  next: Int
+}
+
+type ParsedLoop {
+  item: Int
+  body: Int
+  next: Int
+}
+
+fn skip_lines(cursor: Int) -> Int {
+  var next = cursor
+  while token_kind(next) == "newline" { next = next + 1 }
+  next
+}
+
+fn end_line(cursor: Int) -> Int {
+  skip_lines(require_kind(cursor, "newline", "a line break"))
+}
+
+fn parse_type(cursor: Int) -> ParsedType {
+  let next = require_kind(cursor, "name", "a type")
+  let name = token_value(cursor)
+  if name == "Array" {
+    let item = parse_type(expect_token(next, "["))
+    ParsedType("Array[" + item.name + "]", expect_token(item.next, "]"))
+  } else {
+    ParsedType(name, next)
+  }
+}
+
+fn parse_args(cursor: Int) -> ParsedExpression {
+  let args = sequence()
+  var next = skip_lines(cursor)
+  if token_kind(next) != ")" {
+    var item = parse_expression(next, 1)
+    append_node(args, item.node)
+    next = skip_lines(item.next)
+    while token_kind(next) == "," {
+      item = parse_expression(skip_lines(next + 1), 1)
+      append_node(args, item.node)
+      next = skip_lines(item.next)
+    }
+  }
+  ParsedExpression(args, expect_token(next, ")"))
+}
+
+fn parse_name_or_if(cursor: Int) -> ParsedExpression {
+  let kind = token_kind(cursor)
+  var next = cursor + 1
+  if kind == "if" {
+    parse_if(cursor, false)
+  } else if kind == "match" {
+    parse_match(cursor)
+  } else if kind != "name" {
+    ParsedExpression(syntax_error(cursor, "Expected an expression."), cursor)
+  } else if token_kind(next) == "(" {
+    let args = parse_args(next + 1)
+    ParsedExpression(syntax("call", cursor, args.node, -1, -1), args.next)
+  } else if token_kind(next) == "." {
+    let member = next + 1
+    next = require_kind(member, "name", "a field or list operation")
+    if token_value(member) == "push" and token_kind(next) == "(" {
+      let args = parse_args(next + 1)
+      ParsedExpression(syntax("push", cursor, args.node, -1, -1), args.next)
+    } else {
+      ParsedExpression(syntax("field", cursor, member, -1, -1), next)
+    }
+  } else {
+    ParsedExpression(syntax("read", cursor, -1, -1, -1), next)
+  }
+}
+
+fn braced_block(cursor: Int) -> ParsedExpression {
+  let first = require_kind(cursor, "{", "an opening brace")
+  let body = parse_block(first, "}", false)
+  ParsedExpression(body.node, require_kind(body.next, "}", "a closing brace"))
+}
+
+fn parse_if(cursor: Int, braces: Bool) -> ParsedExpression {
+  let condition = parse_expression(cursor + 1, 1)
+  var no = -1
+  if braces or token_kind(condition.next) == "{" {
+    let yes = braced_block(condition.next)
+    var next = yes.next
+    let after_lines = skip_lines(next)
+    if token_kind(after_lines) == "else" {
+      if token_kind(after_lines + 1) == "if" {
+        let alternate = parse_if(after_lines + 1, true)
+        no = sequence()
+        append_node(no, alternate.node)
+        next = alternate.next
+      } else {
+        let alternate = braced_block(after_lines + 1)
+        no = alternate.node
+        next = alternate.next
+      }
+    }
+    ParsedExpression(syntax("if", cursor, condition.node, yes.node, no), next)
+  } else {
+    var first = require_kind(condition.next, "newline", "a line break after the condition")
+    let yes = parse_block(first, "end", true)
+    var next = yes.next
+    if token_kind(next) == "else" {
+      first = require_kind(next + 1, "newline", "a line break after else")
+      let alternate = parse_block(first, "end", false)
+      no = alternate.node
+      next = alternate.next
+    }
+    ParsedExpression(syntax("if", cursor, condition.node, yes.node, no), expect_token(next, "end"))
+  }
+}
+
+fn parse_match(cursor: Int) -> ParsedExpression {
+  let subject = parse_expression(cursor + 1, 1)
+  let first = require_kind(subject.next, "{", "an opening brace after the matched value")
+  var next = skip_lines(first)
+  let cases = sequence()
+  while token_kind(next) != "}" {
+    let tag = next
+    next = require_kind(tag, "name", "a case name")
+    let binding = expect_token(next, "(")
+    next = require_kind(binding, "name", "a case variable")
+    next = expect_token(next, ")")
+    let body = braced_block(next)
+    append_node(cases, syntax("case", tag, binding, body.node, -1))
+    next = skip_lines(body.next)
+  }
+  ParsedExpression(syntax("match", cursor, subject.node, cases, -1), next + 1)
+}
+
+fn parse_iteration(cursor: Int) -> ParsedLoop {
+  let braces = token_kind(cursor) == "{"
+  let opener = if braces { "{" } else { "do" }
+  let close = if braces { "}" } else { "end" }
+  let item = expect_token(expect_token(cursor, opener), "|")
+  var next = require_kind(item, "name", "a loop variable")
+  next = expect_token(next, "|")
+  if braces == false { next = require_kind(next, "newline", "a line break") }
+  let body = parse_block(next, close, false)
+  ParsedLoop(item, body.node, expect_token(body.next, close))
+}
+
+
+fn parse_list(cursor: Int, game_list: Bool) -> ParsedExpression {
+  var next = expect_token(cursor + 1, "=")
+  if game_list { next = expect_token(next, "game") }
+  let after_list = require_kind(next, "name", "List")
+  if token_value(next) != "List" {
+    syntax_error(cursor, "Expected List[Type](capacity).")
+  }
+  let item = expect_token(after_list, "[")
+  next = require_kind(item, "name", "a record type")
+  next = expect_token(next, "]")
+  let capacity = expect_token(next, "(")
+  next = require_kind(capacity, "number", "a positive integer capacity")
+  let kind = if game_list { "game_list" } else { "frame_list" }
+  ParsedExpression(syntax(kind, cursor, item, capacity, -1), expect_token(next, ")"))
+}
+
+fn parse_while(cursor: Int) -> ParsedExpression {
+  let condition = parse_expression(cursor + 1, 1)
+  if token_kind(condition.next) == "{" {
+    let body = braced_block(condition.next)
+    ParsedExpression(syntax("while", cursor, condition.node, body.node, -1), body.next)
+  } else {
+    let first = require_kind(condition.next, "newline", "a line break after the condition")
+    let body = parse_block(first, "end", false)
+    ParsedExpression(syntax("while", cursor, condition.node, body.node, -1), expect_token(body.next, "end"))
+  }
+}
+
+fn parse_name_statement(cursor: Int) -> ParsedExpression {
+  let next_kind = token_kind(cursor + 1)
+  if next_kind == "=" {
+    let value = parse_expression(cursor + 2, 1)
+    ParsedExpression(syntax("assign", cursor, value.node, -1, -1), value.next)
+  } else if next_kind == "." and token_value(cursor + 2) == "each" and (token_kind(cursor + 3) == "do" or token_kind(cursor + 3) == "{") {
+    let loop = parse_iteration(cursor + 3)
+    ParsedExpression(syntax("each", cursor, loop.item, loop.body, -1), loop.next)
+  } else if next_kind == "." and token_kind(cursor + 3) == "=" {
+    let member = cursor + 2
+    let after_member = require_kind(member, "name", "a field name")
+    let value = parse_expression(after_member + 1, 1)
+    ParsedExpression(syntax("write", cursor, member, value.node, -1), value.next)
+  } else {
+    parse_expression(cursor, 1)
+  }
+}
+
+fn parse_binding(cursor: Int, kind: String) -> ParsedExpression {
+  let name = cursor + 1
+  let equal = require_kind(name, "name", "a local name")
+  let start = expect_token(equal, "=")
+  if token_value(start) == "List" and token_kind(start + 1) == "[" {
+    if kind != "let" { syntax_error(name, "Declare a frame list with let.") }
+    parse_list(name, false)
+  } else {
+    let value = parse_expression(start, 1)
+    ParsedExpression(syntax(kind, name, value.node, -1, -1), value.next)
+  }
+}
+
+fn parse_statement(cursor: Int) -> ParsedExpression {
+  let kind = token_kind(cursor)
+  if kind == "return" {
+    let value = parse_expression(cursor + 1, 1)
+    ParsedExpression(syntax("return", cursor, value.node, -1, -1), value.next)
+  } else if kind == "while" { parse_while(cursor) }
+  else if kind == "let" or kind == "var" { parse_binding(cursor, kind) }
+  else if kind == "name" { parse_name_statement(cursor) }
+  else { parse_expression(cursor, 1) }
+}
+
+fn block_ended(cursor: Int, close: String, allow_else: Bool) -> Bool {
+  let kind = token_kind(cursor)
+  kind == close or kind == "eof" or (allow_else and kind == "else")
+}
+
+fn parse_block(cursor: Int, close: String, allow_else: Bool) -> ParsedExpression {
+  let body = sequence()
+  var next = skip_lines(cursor)
+  while block_ended(next, close, allow_else) == false {
+    let statement = parse_statement(next)
+    append_node(body, statement.node)
+    next = statement.next
+    if close != "}" or token_kind(next) != "}" { next = end_line(next) }
+  }
+  ParsedExpression(body, next)
+}
+
+fn parse_import(cursor: Int) -> Int {
+  let first = cursor + 1
+  var next = require_kind(first, "name", "std")
+  if token_value(first) != "std" { syntax_error(cursor, "Imports must start with std.") }
+  let module = expect_token(next, ".")
+  next = require_kind(module, "name", "a standard library module")
+  var record = -1
+  if token_kind(next) == "[" {
+    record = next + 1
+    next = expect_token(require_kind(record, "name", "a record type"), "]")
+  }
+  add_declaration("import", syntax("import", cursor, module, record, -1))
+  next
+}
+
+fn parse_field(cursor: Int, description: String) -> ParsedExpression {
+  let next = require_kind(cursor, "name", description)
+  let kind = parse_type(expect_token(next, ":"))
+  ParsedExpression(parameter(cursor, kind.name), kind.next)
+}
+
+fn parse_record(cursor: Int, is_choice: Bool) -> Int {
+  let name = cursor + 1
+  let description = if is_choice { "a choice name" } else { "a record name" }
+  var next = require_kind(name, "name", description)
+  let braces = is_choice or token_kind(next) == "{"
+  let close = if braces { "}" } else { "end" }
+  if braces { next = require_kind(next, "{", "an opening brace") }
+  else { next = require_kind(next, "newline", "a line break") }
+  next = skip_lines(next)
+  let fields = sequence()
+  while token_kind(next) != close {
+    let field = parse_field(next, "a field name or " + close)
+    append_node(fields, field.node)
+    next = field.next
+    if braces == false or token_kind(next) != close { next = end_line(next) }
+  }
+  let group = if is_choice { "choice" } else { "record" }
+  add_declaration(group, syntax("record", name, fields, -1, -1))
+  next + 1
+}
+
+fn parse_params(cursor: Int) -> ParsedExpression {
+  let params = sequence()
+  var next = cursor
+  if token_kind(next) != ")" {
+    var field = parse_field(next, "a parameter name")
+    append_node(params, field.node)
+    next = field.next
+    while token_kind(next) == "," {
+      field = parse_field(next + 1, "a parameter name")
+      append_node(params, field.node)
+      next = field.next
+    }
+  }
+  ParsedExpression(params, expect_token(next, ")"))
+}
+
+fn parse_function(cursor: Int) -> Int {
+  var next = cursor
+  var server_token = -1
+  if token_kind(next) == "server" {
+    server_token = next
+    next = next + 1
+  }
+  let external = token_kind(next) == "extern"
+  if external { next = next + 1 }
+  let braces = token_kind(next) == "fn"
+  let marker = if braces { "fn" } else { "def" }
+  let name = require_kind(next, marker, "fn, def, type, a game list, or each_frame")
+  next = require_kind(name, "name", "a function name")
+  let params = parse_params(expect_token(next, "("))
+  let kind = parse_type(expect_token(params.next, "->"))
+  if external {
+    add_declaration("function", function_node(name, params.node, kind.name, server_token, -1, -1, -1))
+    kind.next
+  } else if braces {
+    let body = braced_block(kind.next)
+    add_declaration("function", function_node(name, params.node, kind.name, server_token, body.node, kind.next, body.next - 1))
+    body.next
+  } else {
+    let first = require_kind(kind.next, "newline", "a line break")
+    let body = parse_block(first, "end", false)
+    let closing = expect_token(body.next, "end")
+    add_declaration("function", function_node(name, params.node, kind.name, server_token, body.node, -1, closing - 1))
+    closing
+  }
+}
+
+fn parse_declaration(cursor: Int) -> Int {
+  let kind = token_kind(cursor)
+  if kind == "import" { parse_import(cursor) }
+  else if kind == "type" or kind == "choice" { parse_record(cursor, kind == "choice") }
+  else if kind == "each_frame" {
+    let loop = parse_iteration(cursor + 1)
+    add_declaration("function", syntax("frame", cursor, loop.item, loop.body, -1))
+    loop.next
+  } else if kind == "name" and token_kind(cursor + 1) == "=" and token_kind(cursor + 2) == "game" {
+    let declaration = parse_list(cursor, true)
+    add_declaration("list", declaration.node)
+    declaration.next
+  } else {
+    parse_function(cursor)
+  }
+}
+
+fn parse_program() -> Bool {
+  var next = skip_lines(0)
+  while token_kind(next) != "eof" {
+    next = end_line(parse_declaration(next))
+  }
+  true
+}

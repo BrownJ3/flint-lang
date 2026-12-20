@@ -1,0 +1,127 @@
+import std.browser
+import std.form[Submission]
+
+fn feedback_form(parent: String) -> Bool {
+  let labels = SubmissionLabels(
+    "Name",
+    "Build tested (required)",
+    "Rating (1–5)",
+    "Session length (minutes)",
+    "I would play again"
+  )
+  bind_form(parent, "feedback", labels, "Save feedback")
+}
+
+fn mount() -> Bool {
+  document_title("Flint Feedback")
+  let main = element("app", "main", "", "")
+  page_header(main)
+  element(main, "h1", "", "Playtest feedback")
+
+  let layout = element(main, "div", "", "")
+  attribute(layout, "class", "layout")
+
+  let panel = element(layout, "section", "", "")
+  attribute(panel, "class", "panel details")
+  element(panel, "h2", "", "Record a session")
+  feedback_form(panel)
+
+  let saved_panel = element(layout, "section", "", "")
+  attribute(saved_panel, "class", "panel details")
+  element(saved_panel, "h2", "", "Saved sessions")
+  element(saved_panel, "div", "submissions", "Loading saved sessions…")
+
+  load_sessions()
+}
+
+fn page_header(main: String) -> Bool {
+  let header = element(main, "header", "", "")
+  element(header, "strong", "", "◆ FLINT")
+
+  let links = element(header, "span", "", "")
+  let browser_link = element(links, "a", "", "Read the code")
+  attribute(browser_link, "href", "/source/browser")
+  element(links, "span", "", " · ")
+  let server_link = element(links, "a", "", "Server contract")
+  attribute(server_link, "href", "/source/server")
+}
+
+fn optional_prefix(value: String) -> String {
+  if value == "" {
+    return ""
+  }
+
+  value + " · "
+}
+
+fn display_session(saved: SavedSubmission) -> String {
+  let item = saved.submission
+  let replay = if item.would_return {
+    "Would play again"
+  } else {
+    "Would not play again"
+  }
+
+  let label = optional_prefix(item.name) + optional_prefix(item.build)
+  let details = int_text(item.rating) + "/5 · " + int_text(item.minutes) + " min · " + replay
+
+  let row = element("submissions", "p", "", label + details)
+  element(row, "br", "", "")
+  let stamp = element(row, "time", "", local_date(saved.saved_at))
+  attribute(stamp, "datetime", saved.saved_at)
+  row
+}
+
+fn load_sessions() -> Bool {
+  display_sessions(list_sessions())
+  form_ready("feedback")
+}
+
+fn display_sessions(entries: Array[SavedSubmission]) -> Bool {
+  set_text("submissions", "")
+
+  if array_count(entries) == 0 {
+    element("submissions", "p", "no_sessions", "No feedback saved yet.")
+    return true
+  }
+
+  var index = 0
+  while index < array_count(entries) {
+    display_session(array_at(entries, index))
+    index = index + 1
+  }
+  true
+}
+
+fn mount_failed() -> Bool {
+  set_text("submissions", "Saved sessions are unavailable.")
+  form_message("feedback", "Could not load saved sessions. Reload to try again.")
+}
+
+fn submit_form(input: Submission) -> Bool {
+  form_message("feedback", "Saving…")
+  show_result(send_feedback(input))
+}
+
+fn send_feedback(input: Submission) -> SubmitResult {
+  let clean = validate(input)?
+  submit(clean)
+}
+
+fn show_result(result: SubmitResult) -> Bool {
+  match result {
+    saved(entry) {
+      remove("no_sessions")
+      let row = display_session(entry)
+      move_first("submissions", row)
+      clear_form("feedback")
+      form_message("feedback", "Feedback saved.")
+    }
+    rejected(error) { form_error("feedback", error.field, error.message) }
+    unavailable(message) { form_message("feedback", message) }
+  }
+}
+
+fn submit_failed() -> Bool {
+  form_message("feedback", "Could not confirm the save. Reload to check saved sessions before retrying.")
+}
