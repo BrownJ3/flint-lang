@@ -47,7 +47,7 @@ On the server, `import std.sqlite[MyRecord]` opens an embedded SQLite database a
 - `sqlite_exists(key: String) -> Bool` checks the key. `sqlite_save(key: String, record: MyRecord) -> Bool` inserts or updates a record. Both bind the key as a parameter.
 - `sqlite_get(key: String) -> Array[MyRecord]` reads a record by key and returns an empty array when the key is absent.
 - `sqlite_update(key: String, version_field: String, expected: String, record: MyRecord) -> Bool` updates an existing record atomically if its version field matches the expected string. The replacement record must carry a new version string. A stale or missing record returns `false`.
-- `sqlite_query(sql: String) -> Array[MyRecord]` runs a read-only SQL statement that returns a single JSON column of records. Use app-defined SQL such as `SELECT record FROM records WHERE json_extract(record, '$.draft.closed') = 0`. Query parameters are currently unavailable.
+- `sqlite_query(sql: String) -> Array[MyRecord]` runs a read-only SQL statement that returns a single JSON column of records. Use app-defined SQL such as `SELECT record FROM records WHERE json_extract(record, '$.draft.closed') = 0`. Until SQLite query bindings are available, keep the SQL fixed in the app and choose among predefined queries for request-driven filters.
 - `new_id()` and `utc_now()` are available with the SQLite import.
 
 See [std/sqlite.fl](../std/sqlite.fl) and [the issue tracker’s server](../issues/server.fl).

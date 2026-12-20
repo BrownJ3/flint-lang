@@ -35,6 +35,16 @@ If port 8787 is busy, run `FLINT_PORT=8790 ./flint dev feedback` and open [local
 
 ![Flint Feedback after the walkthrough. The new Device input appears alongside a saved session with a device and an older session with a fallback value.](docs/feedback-preview.png)
 
+## Try the compiler on Linux or Windows
+
+The standalone server currently builds for macOS. To explore the compiler and its WebAssembly tests on Linux or Windows, clone this repository and run the JavaScript test suite with Node.js 24:
+
+```sh
+node --test compiler.test.js tests/*.test.js
+```
+
+The same command works on macOS. The full-stack quickstart above uses Chrome for WebAssembly JavaScript Promise Integration.
+
 ## Build your own app
 
 ```sh
