@@ -69,3 +69,20 @@ header a { color: var(--accent); }
   background: #1a1212;
   white-space: pre;
 }
+
+#issue-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+#issue-search label {
+  flex-basis: 100%;
+}
+
+#issue-query {
+  flex: 1;
+  min-width: 0;
+}

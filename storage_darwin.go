@@ -35,7 +35,7 @@ func (s storage) operate(ctx context.Context, operation string, args []json.RawM
 		return hex.EncodeToString(bytes[:]), nil
 	case "utc_now":
 		return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"), nil
-	case "sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_get", "sqlite_update":
+	case "sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_get", "sqlite_update":
 		if s.db == nil {
 			return nil, errors.New("SQLite is unavailable")
 		}

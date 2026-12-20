@@ -3,20 +3,11 @@ package main
 import (
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
-
-type buildDiagnostic struct {
-	Message string `json:"message"`
-	File    string `json:"file,omitempty"`
-	Line    int    `json:"line,omitempty"`
-	Column  int    `json:"column,omitempty"`
-	Source  string `json:"source,omitempty"`
-}
 
 type developmentStatus struct {
 	Revision   string           `json:"revision"`
@@ -81,29 +72,6 @@ func (dev *development) close() {
 	if dev.app != nil {
 		dev.app.workers.close()
 	}
-}
-
-var sourceLocation = regexp.MustCompile(`^(?:SyntaxError: )?(server\.fl|browser\.fl):([0-9]+):([0-9]+): (?s:(.*))$`)
-
-func sourceDiagnostic(err error, sources appSources) *buildDiagnostic {
-	diagnostic := &buildDiagnostic{Message: err.Error()}
-	match := sourceLocation.FindStringSubmatch(diagnostic.Message)
-	if match == nil {
-		return diagnostic
-	}
-	diagnostic.File = match[1]
-	diagnostic.Line, _ = strconv.Atoi(match[2])
-	diagnostic.Column, _ = strconv.Atoi(match[3])
-	diagnostic.Message = match[4]
-	source := sources.server
-	if diagnostic.File == "browser.fl" {
-		source = sources.browser
-	}
-	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\r", "\n"), "\n")
-	if diagnostic.Line > 0 && diagnostic.Line <= len(lines) {
-		diagnostic.Source = lines[diagnostic.Line-1]
-	}
-	return diagnostic
 }
 
 func (dev *development) ServeHTTP(w http.ResponseWriter, r *http.Request) {

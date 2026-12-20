@@ -1,6 +1,6 @@
 # Flint runtime reference
 
-A Flint app has two entry files. `browser.fl` defines `mount()` and can import browser bindings. `server.fl` declares shared types and helpers and exposes endpoints with `server fn`. The browser receives ordinary shared definitions and endpoint signatures. It can call those endpoints as typed functions. Server endpoint bodies and server storage imports stay on the server. Keep secrets out of shared definitions.
+A Flint app has two entry files. `browser.fl` defines `mount()` and can import browser bindings. `server.fl` declares shared types and helpers and exposes endpoints with `server fn`. The browser receives types, endpoint signatures, and the helper functions that `browser.fl` calls or names as event handlers, directly or through another helper. It can call the endpoints as typed functions. Endpoint bodies, storage imports, comments, and other helpers stay on the server. The browser entry points `mount`, `mount_failed`, `submit_form`, `submit_failed`, and `collection_row` are always sent, so define them in `browser.fl`. During `flint dev`, the local preview can show the `server.fl` line that caused a build error. Anything in `browser.fl`, or in a helper it calls, is public, so keep secrets out of both.
 
 The standalone macOS runtime uses JavaScriptCore to bootstrap the compiler and wazero to execute server WebAssembly. Go provides HTTP and storage bindings. The browser adapter requires WebAssembly JavaScript Promise Integration for server calls. Chrome on Apple silicon is the verified environment.
 
@@ -11,6 +11,12 @@ Use `FLINT_PORT` to override the default port of 8787 and `FLINT_DATA_DIR` to ov
 ## Live reload
 
 Run `./flint dev <app-directory>` to rebuild when `browser.fl` or `server.fl` changes. Valid builds reload the browser. During a compile error, the preview shows the diagnostic over the last working build and resumes after you save a fix. The same data directory serves every build. The preview reloads the page, so submit any in-progress form before editing its source. Use `flint run` to serve a fixed build.
+
+## Check an app
+
+Run `./flint check feedback` for a diagnostic with a source excerpt and caret, or use `./flint check feedback --json` in scripts. The JSON result contains `ok` and a `diagnostics` array. Locations use 1-based UTF-16 columns and an exclusive `end_column`. A command or runtime error without a source token uses zero for the location fields. The compiler stops at the first error. A successful check exits 0 and leaves the app directory and storage untouched.
+
+The [agent reference](llms.txt) includes the language, standard library, and a complete app. `flint new` copies it into the new project as `AGENTS.md`.
 
 ## Local bindings
 
@@ -27,6 +33,8 @@ Flint compiles the server app once. Each request runs in an isolated WebAssembly
 SQLite uses write-ahead logging, separate read connections, and one writer. Reads can proceed while writes wait for the writer. A handler error ends that request. Requests have a five-second execution deadline after admission, and a canceled request waiting for the writer leaves the queue. A write that has already entered SQLite can still commit after cancellation. The runtime does not automatically replay requests.
 
 ## Runtime bindings
+
+`link` and `attribute` refuse `javascript:` URLs in `href`, `src`, `action`, and `formaction`. They remove the attribute and return `false`, so a link with a saved script URL appears as plain text.
 
 In browser code, write `import std.browser` to use DOM and event functions such as `element`, `set_text`, `on_submit`, and `document_title`. The definitions are in [std/browser.fl](../std/browser.fl).
 
@@ -47,7 +55,7 @@ On the server, `import std.sqlite[MyRecord]` opens an embedded SQLite database a
 - `sqlite_exists(key: String) -> Bool` checks the key. `sqlite_save(key: String, record: MyRecord) -> Bool` inserts or updates a record. Both bind the key as a parameter.
 - `sqlite_get(key: String) -> Array[MyRecord]` reads a record by key and returns an empty array when the key is absent.
 - `sqlite_update(key: String, version_field: String, expected: String, record: MyRecord) -> Bool` updates an existing record atomically if its version field matches the expected string. The replacement record must carry a new version string. A stale or missing record returns `false`.
-- `sqlite_query(sql: String) -> Array[MyRecord]` runs a read-only SQL statement that returns a single JSON column of records. Use app-defined SQL such as `SELECT record FROM records WHERE json_extract(record, '$.draft.closed') = 0`. Until SQLite query bindings are available, keep the SQL fixed in the app and choose among predefined queries for request-driven filters.
+- `sqlite_query(sql: String) -> Array[MyRecord]` runs a read-only SQL statement that returns a single JSON column of records. Use app-defined SQL such as `SELECT record FROM records WHERE json_extract(record, '$.draft.closed') = 0`. Use `sqlite_query_params(sql: String, params: Array[String]) -> Array[MyRecord]` to bind text values separately from the SQL. Use `sqlite_params(value)` for the first value and `sqlite_bind(params, value)` to return a new array with one more value. The array is bound in order to placeholders such as `?1` and `?2`. Keep the SQL fixed in the app and pass user-entered strings as values.
 - `new_id()` and `utc_now()` are available with the SQLite import.
 
 See [std/sqlite.fl](../std/sqlite.fl) and [the issue tracker’s server](../issues/server.fl).

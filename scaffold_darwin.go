@@ -42,14 +42,18 @@ func newApp(dir string) (err error) {
 			err = errors.Join(err, os.Remove(dir))
 		}
 	}()
-	for _, name := range []string{"browser.fl", "server.fl"} {
+	for _, name := range []string{"browser.fl", "server.fl", "AGENTS.md"} {
 		path := filepath.Join(dir, name)
 		file, openErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 		if openErr != nil {
 			return openErr
 		}
 		created = append(created, path)
-		_, writeErr := file.Write(mustEmbed("starter/" + name))
+		source := "starter/" + name
+		if name == "AGENTS.md" {
+			source = "docs/llms.txt"
+		}
+		_, writeErr := file.Write(mustEmbed(source))
 		if err = errors.Join(writeErr, file.Close()); err != nil {
 			return err
 		}

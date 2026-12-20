@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-//go:embed compiler.js hosted.js style.css runtime/browser.js runtime/native.js runtime/shell.html runtime/source.html runtime/dev.js starter/browser.fl starter/server.fl std/browser.fl std/storage.fl std/sqlite.fl std/form.fl std/collection.fl runtime/bootstrap.js compiler/lexer.fl compiler/expressions.fl compiler/program.fl compiler/types.fl runtime/typecheck.js compiler/wasm.fl runtime/codegen.js
+//go:embed compiler.js hosted.js style.css runtime/browser.js runtime/native.js runtime/shell.html runtime/source.html runtime/dev.js starter/browser.fl starter/server.fl docs/llms.txt std/browser.fl std/storage.fl std/sqlite.fl std/form.fl std/collection.fl runtime/bootstrap.js compiler/lexer.fl compiler/expressions.fl compiler/program.fl compiler/types.fl runtime/typecheck.js compiler/wasm.fl runtime/codegen.js
 var files embed.FS
 
 type asset struct {
@@ -37,13 +37,18 @@ type runtimeServer struct {
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if !errors.Is(err, errCheckFailed) {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
-	const usage = "Usage:\n  flint new <app-directory>\n  flint run <app-directory>\n  flint dev <app-directory>"
+	const usage = "Usage:\n  flint new <app-directory>\n  flint run <app-directory>\n  flint dev <app-directory>\n  flint check <app-directory> [--json]"
+	if len(args) > 0 && args[0] == "check" {
+		return checkApp(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Println(usage)
 		return nil
@@ -55,7 +60,7 @@ func run(args []string) error {
 		if err := newApp(args[1]); err != nil {
 			return err
 		}
-		fmt.Printf("Created %s with browser.fl and server.fl.\n", args[1])
+		fmt.Printf("Created %s with browser.fl, server.fl, and AGENTS.md.\n", args[1])
 		return nil
 	}
 
@@ -124,16 +129,17 @@ func mustEmbed(path string) []byte {
 type appSources struct {
 	server, browser string
 	readError       string
+	missingFile     string
 }
 
 func readAppSources(dir string) appSources {
 	server, err := os.ReadFile(filepath.Join(dir, "server.fl"))
 	if err != nil {
-		return appSources{readError: err.Error()}
+		return appSources{readError: err.Error(), missingFile: "server.fl"}
 	}
 	browser, err := os.ReadFile(filepath.Join(dir, "browser.fl"))
 	if err != nil {
-		return appSources{readError: err.Error()}
+		return appSources{readError: err.Error(), missingFile: "browser.fl"}
 	}
 	return appSources{server: string(server), browser: string(browser)}
 }
@@ -176,9 +182,17 @@ func (builder *appBuilder) close() {
 	}
 }
 
-func prepareSources(vm *engine, sources appSources) (*runtimeServer, error) {
+type linkedApp struct {
+	Shared     string
+	Routes     []string
+	SQLite     bool
+	Image      json.RawMessage
+	Diagnostic *buildDiagnostic
+}
+
+func compileSources(vm *engine, sources appSources) (*linkedApp, error) {
 	if sources.readError != "" {
-		return nil, errors.New(sources.readError)
+		return nil, &buildDiagnostic{File: sources.missingFile, Severity: "error", Message: sources.readError}
 	}
 	for _, script := range []string{"compiler.js", "hosted.js", "runtime/bootstrap.js", "runtime/typecheck.js", "runtime/codegen.js", "runtime/native.js"} {
 		if _, err := vm.eval(string(mustEmbed(script))); err != nil {
@@ -204,13 +218,19 @@ func prepareSources(vm *engine, sources appSources) (*runtimeServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	var linked struct {
-		Shared string
-		Routes []string
-		SQLite bool
-		Image  json.RawMessage
-	}
+	var linked linkedApp
 	if err := json.Unmarshal([]byte(output), &linked); err != nil {
+		return nil, err
+	}
+	if linked.Diagnostic != nil {
+		return nil, linked.Diagnostic
+	}
+	return &linked, nil
+}
+
+func prepareSources(vm *engine, sources appSources) (*runtimeServer, error) {
+	linked, err := compileSources(vm, sources)
+	if err != nil {
 		return nil, err
 	}
 	assets := map[string]asset{

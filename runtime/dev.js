@@ -19,10 +19,15 @@
     title.textContent = 'Flint could not build this edit';
     const location = document.createElement('p');
     location.className = 'flint-dev-location';
-    location.textContent = diagnostic.file ? [diagnostic.file, diagnostic.line, diagnostic.column].join(':') : '';
+    location.textContent = diagnostic.line ? [diagnostic.file, diagnostic.line, diagnostic.column].join(':') : diagnostic.file || '';
     const message = document.createElement('p');
     message.textContent = diagnostic.message;
     panel.replaceChildren(title, location, message);
+    if (diagnostic.hint) {
+      const hint = document.createElement('p');
+      hint.textContent = diagnostic.hint;
+      panel.append(hint);
+    }
     if (diagnostic.source) {
       const excerpt = document.createElement('pre');
       const indent = diagnostic.source.slice(0, diagnostic.column - 1).replace(/[^\t]/g, ' ');

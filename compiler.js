@@ -12,8 +12,12 @@ const Flint = (() => {
     ['+', [5, 0x6a, 0xa0]], ['-', [5, 0x6b, 0xa1]],
     ['*', [6, 0x6c, 0xa2]], ['/', [6, 0x6d, 0xa3]]
   ]);
-  function fail(token, message) {
-    throw new SyntaxError('Line ' + token.line + ', column ' + token.column + ': ' + message);
+  function fail(token, message, hint = '') {
+    const { line, column, value } = token;
+    const error = new SyntaxError('Line ' + line + ', column ' + column + ': ' + message);
+    error.diagnostic = { line, column, end_column: column + Math.max(1, value?.length ?? 0),
+      severity: 'error', message, hint };
+    throw error;
   }
   function lex(source) {
     const tokens = [];
@@ -963,10 +967,44 @@ const Flint = (() => {
     ]);
     return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, formRecord: formBinding?.record, sqlite: seen.has('sqlite'), literals: hosted?.literals ?? [] };
   }
-  function browserInterface(source, tokenize = lex, makeExpressionParser, parseProgram) {
+  // The runtime and std.collection call these by name, so browser code may define them without calling them.
+  const browserEntryPoints = ['mount', 'mount_failed', 'submit_form', 'submit_failed', 'collection_row'];
+  function calledNames(tokens) {
+    return tokens.filter((token, index) => token.kind === 'name' && tokens[index + 1]?.kind === '(').map(token => token.value);
+  }
+  // Everything returned here is public. Comments are always removed. Given the browser's tokens,
+  // helpers the browser never calls are removed too, so server-only helpers stay on the server.
+  function browserInterface(source, browserTokens, tokenize = lex, makeExpressionParser, parseProgram) {
     const lines = source.split(/\r\n?|\n/);
     const tokens = tokenize(source);
     const { functions, libraryImports } = parseProgram ? parseProgram(tokens) : parse(tokens, makeExpressionParser);
+    const codeEnds = lines.map(() => 0);
+    for (const token of tokens) {
+      if (token.value !== undefined) codeEnds[token.line - 1] = token.column - 1 + token.value.length;
+    }
+    codeEnds.forEach((end, index) => { lines[index] = lines[index].slice(0, end); });
+    if (browserTokens) {
+      const helpers = new Map(functions.filter(fn => !fn.server && fn.end).map(fn => [fn.token.value, fn]));
+      const body = fn => tokens.filter(({ line }) => line >= fn.token.line && line <= fn.end.line);
+      const hidden = [...helpers.values(), ...functions.filter(fn => fn.server && fn.end)].flatMap(body);
+      const outside = new Set(tokens);
+      for (const token of hidden) outside.delete(token);
+      const reached = new Set();
+      // on_submit and form_submit name their handlers in strings.
+      const handlerNames = list => list.filter(token => token.kind === 'string').map(token => JSON.parse(token.value))
+        .filter(name => helpers.get(name)?.params.length === 0 && helpers.get(name).result === 'Bool');
+      const references = list => [...calledNames(list), ...handlerNames(list)];
+      const pending = [...browserEntryPoints, ...references(browserTokens), ...references([...outside])];
+      while (pending.length) {
+        const name = pending.pop();
+        if (reached.has(name) || !helpers.has(name)) continue;
+        reached.add(name);
+        pending.push(...references(body(helpers.get(name))));
+      }
+      for (const [name, fn] of helpers) {
+        if (!reached.has(name)) lines.fill('', fn.token.line - 1, fn.end.line);
+      }
+    }
     for (const entry of libraryImports) {
       if (entry.module === 'storage' || entry.module === 'sqlite') lines[entry.token.line - 1] = '';
     }
@@ -989,11 +1027,13 @@ const Flint = (() => {
   }
   function withStandardLibrary(sources, tokenize = lex, makeExpressionParser, parseProgram, checkProgram, emitModule) {
     return {
+      diagnostic: fail,
       compileGame: (source, options) => compileGame(source, { ...options, library: sources, tokenize, makeExpressionParser, parseProgram, checkProgram, emitModule }),
-      browserInterface: source => browserInterface(source, tokenize, makeExpressionParser, parseProgram)
+      tokenize,
+      browserInterface: (source, browserTokens) => browserInterface(source, browserTokens, tokenize, makeExpressionParser, parseProgram)
     };
   }
-  return { compile: source => compileGame(source).bytes, compileGame, browserInterface, withStandardLibrary, tokenize: lex };
+  return { compile: source => compileGame(source).bytes, compileGame, browserInterface, withStandardLibrary, tokenize: lex, diagnostic: fail };
 })();
 
 if (typeof module !== 'undefined') module.exports = Flint;

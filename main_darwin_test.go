@@ -69,3 +69,23 @@ func TestNativeFeedbackAcrossRuntimeRestart(t *testing.T) {
 		t.Fatalf("reloaded records do not match the saved record: %s", listed.Body)
 	}
 }
+
+func TestServedSourcesOmitServerOnlyCode(t *testing.T) {
+	vm := startEngine()
+	defer vm.close()
+	app, err := prepareSources(vm, appSources{
+		server:  "# SECRET note\nfn secret() -> String { \"SECRET\" }\nfn clean(value: String) -> String { trim(value) }\nserver fn size() -> Int { length(secret()) }\n",
+		browser: "fn mount() -> Bool { clean(\"x\") == \"x\" }\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, served := range app.assets {
+		if strings.Contains(string(served.body), "SECRET") {
+			t.Errorf("%s exposes server-only code", path)
+		}
+	}
+	if !strings.Contains(string(app.assets["/server.fl"].body), "fn clean(") {
+		t.Error("/server.fl is missing the helper browser.fl calls")
+	}
+}

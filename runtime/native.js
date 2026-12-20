@@ -15,24 +15,40 @@ class TextEncoder {
   }
 }
 
-// The browser compilation unit joins two files. Report locations in the source the user edits.
-function withSourceLocation(work, serverLines = null) {
+// Translate locations in the joined browser unit back to the source on disk.
+function withSourceLocation(work, server, browser = null, serverLines = null) {
   try {
     return work();
   } catch (error) {
-    const match = /^Line (\d+), column (\d+): (.*)$/s.exec(error.message);
-    if (!(error instanceof SyntaxError) || !match) throw error;
-    const line = Number(match[1]);
-    const inBrowser = serverLines !== null && line > serverLines;
+    if (!error.diagnostic) throw error;
+    const diagnostic = error.diagnostic;
+    const inBrowser = serverLines !== null && diagnostic.line > serverLines;
     const file = inBrowser ? 'browser.fl' : 'server.fl';
-    const actualLine = inBrowser ? line - serverLines : line;
-    throw new SyntaxError(file + ':' + actualLine + ':' + match[2] + ': ' + match[3]);
+    const lines = (inBrowser ? browser : server).split(/\r\n?|\n/);
+    let line = inBrowser ? diagnostic.line - serverLines : diagnostic.line;
+    let { column, end_column } = diagnostic;
+    if (line > lines.length) {
+      line = lines.length;
+      column = lines.at(-1).length + 1;
+      end_column = column + 1;
+    }
+    error.diagnostic = { ...diagnostic, file, line, column, end_column };
+    throw error;
   }
 }
 
 function prepareNative(server, browser, library, compilerSources) {
+  try {
+    return JSON.stringify(compileNative(server, browser, library, compilerSources));
+  } catch (error) {
+    if (!error.diagnostic) throw error;
+    return JSON.stringify({ diagnostic: error.diagnostic });
+  }
+}
+
+function compileNative(server, browser, library, compilerSources) {
   const compiler = bootstrapCompiler(compilerSources, library, Flint, FlintHosted, bootstrapTypeChecker, bootstrapCodegen);
-  const serverProgram = withSourceLocation(() => compiler.compileGame(server, { host: true, target: 'server' }));
+  const serverProgram = withSourceLocation(() => compiler.compileGame(server, { host: true, target: 'server' }), server);
   const image = {
     bytes: Array.from(serverProgram.bytes),
     signatures: Object.fromEntries([...serverProgram.signatures]
@@ -44,14 +60,20 @@ function prepareNative(server, browser, library, compilerSources) {
     imports: serverProgram.imports,
     literals: serverProgram.literals
   };
-  const shared = withSourceLocation(() => compiler.browserInterface(server));
+  const browserTokens = withSourceLocation(() => compiler.tokenize(browser), server, browser, 0);
+  const shared = withSourceLocation(() => compiler.browserInterface(server, browserTokens), server);
   const serverLines = shared.split(/\r\n?|\n/).length;
-  const program = withSourceLocation(
-    () => compiler.compileGame(shared + '\n' + browser, { host: true, target: 'browser' }), serverLines
-  );
-  const mount = program.signatures.get('mount');
-  if (!mount?.body || mount.params.length || !mount.result) throw new Error('browser.fl: define a zero-argument mount() entry point.');
-  return JSON.stringify({ shared, routes: Object.keys(image.signatures), sqlite: serverProgram.sqlite, image });
+  const program = withSourceLocation(() => {
+    const compiled = compiler.compileGame(shared + '\n' + browser, { host: true, target: 'browser' });
+    const mount = compiled.signatures.get('mount');
+    if (!mount?.body || mount.params.length || !mount.result) {
+      const token = mount?.token?.line > serverLines ? mount.token : { line: serverLines + 1, column: 1 };
+      Flint.diagnostic(token, 'Define a zero-argument mount() entry point.', 'Use fn mount() -> Bool { ... } in browser.fl.');
+    }
+    return compiled;
+  }, server, browser, serverLines);
+  new WebAssembly.Module(program.bytes);
+  return { shared, routes: Object.keys(image.signatures), sqlite: serverProgram.sqlite, image };
 }
 
 function sourceSections(source) {

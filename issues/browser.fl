@@ -14,14 +14,15 @@ fn mount() -> Bool {
   element(list_panel, "h2", "", "Issues")
   let filters = element(list_panel, "nav", "", "")
   attribute(filters, "class", "issue-filters")
-  filter_link(filters, "/", "All issues", open_only() == false)
-  filter_link(filters, "?filter=open", "Open issues", open_only())
+  filter_link(filters, issue_url("", false), "All issues", open_only() == false)
+  filter_link(filters, issue_url("", true), "Open issues", open_only())
+  title_search(list_panel)
   element(list_panel, "div", "issue-list", "")
 
   let editing = query_text("edit")
   let heading = if editing == "" { "New issue" } else { "Edit issue" }
   element(form_panel, "h2", "", heading)
-  if editing != "" { link(form_panel, if open_only() { "?filter=open" } else { "/" }, "New issue") }
+  if editing != "" { link(form_panel, issue_url("", open_only()), "New issue") }
   bind_form(form_panel, "issue", IssueDraftLabels("Title", "Details", "Closed"), "Save issue")
 
   refresh_issues()
@@ -46,6 +47,38 @@ fn open_only() -> Bool {
   query_text("filter") == "open"
 }
 
+fn title_search(parent: String) -> Bool {
+  let search_form = form(parent, "issue-search")
+  attribute(search_form, "action", "/")
+  attribute(search_form, "role", "search")
+  let caption = element(search_form, "label", "", "Search by title")
+  attribute(caption, "for", "issue-query")
+  let input = element(search_form, "input", "issue-query", "")
+  attribute(input, "type", "search")
+  attribute(input, "name", "q")
+  attribute(input, "value", query_text("q"))
+  if open_only() {
+    let filter = element(search_form, "input", "", "")
+    attribute(filter, "type", "hidden")
+    attribute(filter, "name", "filter")
+    attribute(filter, "value", "open")
+  }
+  let search = element(search_form, "button", "", "Search")
+  attribute(search, "type", "submit")
+}
+
+fn append_query(params: String, field: String) -> String {
+  if params == "" { field } else { params + "&" + field }
+}
+
+fn issue_url(editing: String, open: Bool) -> String {
+  let edit = if editing == "" { "" } else { "edit=" + editing }
+  let filter = if open { append_query(edit, "filter=open") } else { edit }
+  let title = query_text("q")
+  let params = if title == "" { filter } else { append_query(filter, "q=" + url_encode(title)) }
+  if params == "" { "/" } else { "?" + params }
+}
+
 fn filter_link(parent: String, href: String, label: String, current: Bool) -> Bool {
   let anchor = element(parent, "a", "", label)
   attribute(anchor, "href", href)
@@ -55,7 +88,9 @@ fn filter_link(parent: String, href: String, label: String, current: Bool) -> Bo
 
 fn refresh_issues() -> Bool {
   let empty = if open_only() { "No open issues." } else { "No issues yet." }
-  collection_render("issue-list", list_issues(open_only()), empty)
+  let title = trim(query_text("q"))
+  let message = if title == "" { empty } else { "No matching issues." }
+  collection_render("issue-list", search_issues(open_only(), title), message)
 }
 
 fn collection_row(parent: String, issue: Issue) -> Bool {
@@ -65,8 +100,7 @@ fn collection_row(parent: String, issue: Issue) -> Bool {
   element(row, "h3", "", draft.title)
   element(row, "p", "", state)
   if draft.details != "" { element(row, "p", "", draft.details) }
-  let filter = if open_only() { "&filter=open" } else { "" }
-  link(row, "?edit=" + issue.id + filter, "Edit " + draft.title)
+  link(row, issue_url(issue.id, open_only()), "Edit " + draft.title)
 }
 
 fn submit_form(input: IssueDraft) -> Bool {

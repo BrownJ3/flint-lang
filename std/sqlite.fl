@@ -4,5 +4,8 @@ server extern fn utc_now() -> String
 server extern fn sqlite_exists(key: String) -> Bool
 server extern fn sqlite_save(key: String, record: Record) -> Bool
 server extern fn sqlite_query(sql: String) -> Array[Record]
+server extern fn sqlite_params(value: String) -> Array[String]
+server extern fn sqlite_bind(params: Array[String], value: String) -> Array[String]
+server extern fn sqlite_query_params(sql: String, params: Array[String]) -> Array[Record]
 server extern fn sqlite_get(key: String) -> Array[Record]
 server extern fn sqlite_update(key: String, version_field: String, expected: String, record: Record) -> Bool

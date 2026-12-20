@@ -26,6 +26,11 @@ func TestNewAppScaffoldsWithoutOverwriting(t *testing.T) {
 			}
 		}
 
+		guide, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+		if err != nil || !bytes.Equal(guide, mustEmbed("docs/llms.txt")) {
+			t.Fatalf("scaffolded AGENTS.md does not match the language reference: %v", err)
+		}
+
 		browser := filepath.Join(dir, "browser.fl")
 		const edited = "// my changes\n"
 		if err := os.WriteFile(browser, []byte(edited), 0644); err != nil {

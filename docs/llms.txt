@@ -1,0 +1,167 @@
+# Flint agent reference
+
+Run `flint check . --json` from the app directory (or run `./flint check <app> --json` from the Flint checkout). Expect `{"ok":true,"diagnostics":[]}` on success and a nonzero exit on failure. For a source error the first diagnostic has a file, 1-based line and columns, an exclusive end_column, a message, and an optional hint. Run `flint dev .` to serve the app with live reload.
+
+## App and syntax
+
+- Write browser.fl and server.fl. server.fl contains shared types, validation, and server fn endpoints. browser.fl defines fn mount() -> Bool and calls server functions directly with typed arguments. Server externs, server endpoint bodies, comments, and helpers that browser.fl never calls or names as event handlers stay on the server. A helper that browser.fl calls is public; never put secrets in it.
+- New code uses fn name(arg: Type) -> Type { ... }. End statements with a line break. The last expression is the result. return value exits early.
+- Types: Int (signed 32-bit), Float, Bool, String, Array[T], named records and choices. Use true and false. Boolean operators are and and or. Arithmetic operands must have the same numeric type. Use + for String concatenation.
+- let name = value declares an immutable local. var name = value declares a mutable local. name = next updates a var of the same type. Parameters are immutable. Locals have block scope; shadowing a visible name is an error.
+- type Person { name: String } declares a record. Person("Ada") constructs it in field order. Read a field with person.name.
+- choice Lookup { found: Person
+ missing: String } declares typed outcomes. Construct with found(person) or missing("reason"). Use match result { found(person) { person.name } missing(message) { message } }. Cover every case.
+- Use if condition { value } else { other } for a value. Conditions are Bool; both result branches must agree. while condition { ... } loops.
+- let clean = validate(input)? unwraps the first case of a two-case choice. The second payload returns early through the unique non-success case of the enclosing function's result choice with the same payload type.
+- Array[T] results use array_count and array_at. Indexing starts at zero.
+- For sprite code, declare game storage with items = game List[Item](capacity), and frame storage with let scratch = List[Item](capacity) directly in each_frame. Iterate with items.each { |item| ... }; item field writes mutate the list. Web app records are passed as typed values.
+- Use # or // for comments. Imports are import std.browser, import std.form[Draft], import std.collection[Record], import std.storage[Record], and import std.sqlite[Record].
+
+## Built-ins and standard library
+
+length(s: String) -> Int
+trim(s: String) -> String
+int_text(n: Int) -> String
+array_count(a: Array[T]) -> Int
+array_at(a: Array[T], index: Int) -> T
+
+std.storage
+Server only. Stores JSON records on disk. One record type per import. Use new_id() as the key and utc_now() for an ISO timestamp. Pass empty strings for optional sorting or legacy-field names.
+new_id() -> String
+utc_now() -> String
+storage_write(key: String, record: Record) -> Bool
+storage_list(defaults: Record, sort_field: String, legacy_sort_field: String) -> Array[Record]
+storage_exists(key: String) -> Bool
+
+std.sqlite
+Server only. The database stores one imported record type in records(id, record). SELECT one JSON record column. Use fixed SQL with ?1, ?2, etc. and bind request values separately with sqlite_query_params.
+new_id() -> String
+utc_now() -> String
+sqlite_exists(key: String) -> Bool
+sqlite_save(key: String, record: Record) -> Bool
+sqlite_query(sql: String) -> Array[Record]
+sqlite_params(value: String) -> Array[String]
+sqlite_bind(params: Array[String], value: String) -> Array[String]
+sqlite_query_params(sql: String, params: Array[String]) -> Array[Record]
+sqlite_get(key: String) -> Array[Record]
+sqlite_update(key: String, version_field: String, expected: String, record: Record) -> Bool
+
+std.browser
+Browser only. element() creates an element and returns its ID. An empty ID asks the runtime to choose one. Mount into the existing root "app". attribute() and link() refuse javascript: URLs and return false.
+document_title(title: String) -> Bool
+element(parent: String, tag: String, id: String, content: String) -> String
+attribute(id: String, name: String, value: String) -> Bool
+remove(id: String) -> Bool
+set_text(id: String, content: String) -> Bool
+text_value(id: String) -> String
+int_value(id: String, fallback: Int) -> Int
+checked_value(id: String) -> Bool
+focus_field(id: String) -> Bool
+clear_form(id: String) -> Bool
+disable(id: String, value: Bool) -> Bool
+move_first(parent: String, child: String) -> Bool
+on_submit(id: String, handler: String, failure: String) -> Bool
+local_date(iso: String) -> String
+form(parent: String, id: String) -> String
+form_field(parent: String, id: String, caption: String, kind: String) -> String
+text_field(parent: String, id: String, caption: String) -> String
+number_field(parent: String, id: String, caption: String) -> String
+checkbox_field(parent: String, id: String, caption: String) -> String
+form_submit(parent: String, button_id: String, caption: String, handler: String, failure: String) -> Bool
+query_text(name: String) -> String
+url_encode(value: String) -> String
+link(parent: String, url: String, label: String) -> Bool
+
+std.form
+Browser only. Record is the bound draft type. Labels is the generated <Draft>Labels constructor taking strings in draft field order. Implement fn submit_form(input: Draft) -> Bool. Call form_ready after the initial page data is loaded.
+bind_form(parent: String, id: String, labels: Labels, button: String) -> Bool
+form_ready(id: String) -> Bool
+form_message(id: String, message: String) -> Bool
+form_error(id: String, field: String, message: String) -> Bool
+form_fill(id: String, input: Record) -> Bool
+
+std.collection
+Browser only. Record needs id: String and draft matching std.form. Implement fn collection_row(parent: String, entry: Record) -> Bool to render a row.
+collection_render(parent: String, entries: Array[Record], empty_message: String) -> Bool
+collection_open(form: String, entries: Array[Record], edit_id: String) -> Bool
+collection_after_save(form: String, edit_id: String, entry: Record) -> Bool
+
+## Complete app
+
+These are the two source files generated by flint new.
+
+browser.fl
+```flint
+import std.browser
+import std.form[NoteDraft]
+import std.collection[Note]
+
+fn mount() -> Bool {
+  document_title("Notes")
+  let main = element("app", "main", "", "")
+  element(main, "h1", "", "Notes")
+  bind_form(main, "note", NoteDraftLabels("Note"), "Save note")
+  element(main, "div", "notes", "")
+  refresh_notes()
+  form_ready("note")
+}
+
+fn refresh_notes() -> Bool {
+  collection_render("notes", list_notes(), "No notes yet.")
+}
+
+fn collection_row(parent: String, note: Note) -> Bool {
+  let draft = note.draft
+  element(parent, "p", "", draft.text)
+  true
+}
+
+fn submit_form(input: NoteDraft) -> Bool {
+  match add_note(input) {
+    saved(note) {
+      collection_after_save("note", "", note)
+      refresh_notes()
+      form_message("note", "Note saved.")
+    }
+    rejected(message) { form_error("note", "text", message) }
+    unavailable(message) { form_message("note", message) }
+  }
+}
+```
+
+server.fl
+```flint
+import std.storage[Note]
+
+type NoteDraft { text: String }
+
+type Note {
+  id: String
+  created_at: String
+  draft: NoteDraft
+}
+
+choice NoteResult {
+  saved: Note
+  rejected: String
+  unavailable: String
+}
+
+server fn list_notes() -> Array[Note] {
+  storage_list(Note("", "", NoteDraft("")), "created_at", "")
+}
+
+server fn add_note(input: NoteDraft) -> NoteResult {
+  let text = trim(input.text)
+  if text == "" or length(text) > 280 {
+    return rejected("Enter a note from 1 to 280 characters.")
+  }
+
+  let id = new_id()
+  let note = Note(id, utc_now(), NoteDraft(text))
+  if storage_write(id, note) == false {
+    return unavailable("Could not save the note.")
+  }
+  saved(note)
+}
+```

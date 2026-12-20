@@ -183,6 +183,37 @@ test('a same-line braced server implementation is omitted from the browser inter
   assert(WebAssembly.validate(Flint.compileGame(shared, { host: true, target: 'browser' }).bytes));
 });
 
+test('only helpers the browser calls reach the browser, without comments', () => {
+  const server = `# private note
+type Item { name: String } // type note
+fn secret_key() -> String { "SECRET" }
+fn unused_chain() -> String {
+  secret_key()
+}
+fn clean(value: String) -> String { // helper note
+  shorten(value + " // kept")
+}
+def shorten(value: String) -> String
+  trim(value)
+end
+server fn save(item: Item) -> String {
+  clean(item.name) + unused_chain()
+}`;
+  const browser = 'fn mount() -> Bool { clean("secret_key") == save(Item("x")) } # secret_key()';
+  const shared = Flint.browserInterface(server, Flint.tokenize(browser));
+  assert.doesNotMatch(shared, /SECRET|secret_key|unused_chain|note/);
+  assert.match(shared, /shorten\(value \+ " \/\/ kept"\)/);
+  assert.match(shared, /def shorten/);
+  assert.equal(shared.split('\n').length, server.split('\n').length);
+  const handlers = 'fn on_save() -> Bool { true }\nfn password() -> String { "SECRET" }';
+  const named = Flint.browserInterface(handlers, Flint.tokenize('"on_save" "password"'));
+  assert.match(named, /on_save/);
+  assert.doesNotMatch(named, /SECRET/);
+  const indirect = 'fn on_save() -> Bool { true }\nfn handler() -> String { "on_save" }';
+  assert.match(Flint.browserInterface(indirect, Flint.tokenize('handler()')), /fn on_save/);
+  assert(WebAssembly.validate(Flint.compileGame(shared + '\n' + browser, { host: true, target: 'browser' }).bytes));
+});
+
 test('standard storage imports specialize record types and stay on the server', () => {
   const server = `import std.storage[Entry]
 type Entry { label: String }

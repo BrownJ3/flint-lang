@@ -58,6 +58,7 @@ fn form_submit(parent: String, button_id: String, caption: String, handler: Stri
   on_submit(parent, handler, failure)
 }
 extern fn query_text(name: String) -> String
+extern fn url_encode(value: String) -> String
 
 fn link(parent: String, url: String, label: String) -> Bool {
   let anchor = element(parent, "a", "", label)

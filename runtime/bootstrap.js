@@ -13,8 +13,7 @@ function bootstrapLexer(source, seedCompiler, hosted) {
     emit_token(kind, line, first, last) {
       const token = { line: line + 1, column: first + 1 };
       if (kind === 'invalid') {
-        throw new SyntaxError('Line ' + token.line + ', column ' + token.column +
-          ': Unexpected character ' + JSON.stringify(active.lines[line][first]) + '.');
+        seedCompiler.diagnostic(token, 'Unexpected character ' + JSON.stringify(active.lines[line][first]) + '.');
       }
       if (kind === 'newline' || kind === 'eof') {
         active.tokens.push({ kind, ...token });
@@ -35,13 +34,12 @@ function bootstrapLexer(source, seedCompiler, hosted) {
   };
 }
 
-function parserBridge(state) {
+function parserBridge(state, FlintDiagnostic) {
   const token = cursor => state.tokens[cursor] ?? state.tokens.at(-1);
   const node = handle => state.nodes[handle];
   const store = value => state.nodes.push(value) - 1;
   function report(cursor, message) {
-    const { line, column } = token(cursor);
-    throw new SyntaxError('Line ' + line + ', column ' + column + ': ' + message);
+    FlintDiagnostic(token(cursor), message);
   }
   function requireKind(cursor, kind, description = kind) {
     if (token(cursor).kind !== kind) report(cursor, 'Expected ' + description + '.');
@@ -104,7 +102,7 @@ function parserBridge(state) {
 
 function parserRuntime(source, seedCompiler, hosted) {
   let active;
-  const bindings = Object.fromEntries(Object.keys(parserBridge({})).map(name =>
+  const bindings = Object.fromEntries(Object.keys(parserBridge({}, seedCompiler.diagnostic)).map(name =>
     [name, (...args) => active[name](...args)]));
   const parser = hosted.load(source, seedCompiler, bindings);
   return (state, entry, ...args) => {
@@ -123,7 +121,7 @@ function bootstrapExpressionParser(source, seedCompiler, hosted) {
   const run = parserRuntime(source + declarations, seedCompiler, hosted);
   return (tokens, host) => {
     const state = { tokens, host, nodes: [] };
-    state.bridge = parserBridge(state);
+    state.bridge = parserBridge(state, seedCompiler.diagnostic);
     return (cursor, minimum) => {
       const result = run(state, 'parse_expression', cursor, minimum);
       return { node: state.nodes[result.node], next: result.next };
@@ -136,7 +134,7 @@ function bootstrapProgramParser(source, seedCompiler, hosted) {
   return tokens => {
     const program = { functions: [], records: [], choices: [], lists: [], libraryImports: [] };
     const state = { tokens, program, nodes: [] };
-    state.bridge = parserBridge(state);
+    state.bridge = parserBridge(state, seedCompiler.diagnostic);
     run(state, 'parse_program');
     return program;
   };

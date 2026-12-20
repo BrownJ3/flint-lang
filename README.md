@@ -52,7 +52,7 @@ The same command works on macOS. The full-stack quickstart above uses Chrome for
 FLINT_PORT=8791 ./flint dev my-app
 ```
 
-Open [localhost:8791](http://127.0.0.1:8791/). The starter app has two files. `browser.fl` builds the page and handles form events. `server.fl` defines shared types, validation, and storage-backed server functions. Use `./flint run my-app` to serve a fixed build.
+Open [localhost:8791](http://127.0.0.1:8791/). The starter app has two source files. `browser.fl` builds the page and handles form events. `server.fl` defines shared types, validation, and storage-backed server functions. An `AGENTS.md` language reference comes with them. Run `./flint check my-app --json` to validate an edit without starting the preview, and `./flint run my-app` to serve a fixed build.
 
 | Example | What it shows |
 | --- | --- |

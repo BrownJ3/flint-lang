@@ -5,6 +5,8 @@ extern fn node_child(node: Int, member: String) -> Int
 extern fn node_group(node: Int, member: String) -> Int
 extern fn group_size(group: Int) -> Int
 extern fn group_item(group: Int, index: Int) -> Int
+extern fn fail_hint(node: Int, message: String, hint: String) -> Bool
+extern fn choice_hint(kind: String) -> String
 extern fn fail_type(node: Int, message: String) -> Bool
 extern fn remember_propagation(node: Int, success: String, failure: String, target: String) -> Bool
 extern fn remember_type(node: Int, kind: String) -> Bool
@@ -126,7 +128,12 @@ fn check_call(node: Int, scope: Int) -> String {
   } else {
     if host_entry(name) { fail_type(node, "The host calls init and frame.") }
     let params = signature_parameters(name)
-    if params < 0 { fail_type(node, "Unknown function " + name + ".") }
+    if params < 0 {
+      if name == "len" {
+        fail_hint(node, "Unknown function len.", "Use length(s) for String or array_count(a) for Array.")
+      }
+      fail_type(node, "Unknown function " + name + ".")
+    }
     if group_size(args) != group_size(params) {
       fail_type(node, "Expected " + int_text(group_size(params)) + " arguments for " + name + argument_hint(name) + ", got " + int_text(group_size(args)) + ".")
     }
@@ -190,7 +197,7 @@ fn seen_case(cases: Int, tag: String, before: Int) -> Bool {
 fn check_match(node: Int, scope: Int, wants_value: Bool) -> String {
   let subject = check_node(node_child(node, "value"), scope, true)
   let declared = choice_cases(subject)
-  if declared < 0 { fail_type(node, "Match needs a choice value.") }
+  if declared < 0 { fail_hint(node, "Match needs a choice value.", choice_hint(subject)) }
   let arms = node_group(node, "cases")
   var index = 0
   var result = "!return"
@@ -201,7 +208,7 @@ fn check_match(node: Int, scope: Int, wants_value: Bool) -> String {
     let tag = node_child(arm, "tag")
     let name = node_name(tag)
     let payload = case_type(subject, name)
-    if payload == "" { fail_type(tag, "Unknown case " + name + " for " + subject + ".") }
+    if payload == "" { fail_hint(tag, "Unknown case " + name + " for " + subject + ".", choice_hint(subject)) }
     if seen_case(arms, name, index) { fail_type(tag, "Duplicate case " + name + ".") }
     let inner = fresh_scope(scope)
     bind_local(inner, node_child(arm, "binding"), payload, "", false)
@@ -224,7 +231,7 @@ fn check_match(node: Int, scope: Int, wants_value: Bool) -> String {
     }
     index = index + 1
   }
-  if missing != "" { fail_type(node, "Missing cases for " + subject + ": " + missing + ".") }
+  if missing != "" { fail_hint(node, "Missing cases for " + subject + ": " + missing + ".", choice_hint(subject)) }
   if mismatch >= 0 { expect_type(mismatch, other, result) }
   result
 }
@@ -245,6 +252,14 @@ fn check_field(node: Int, scope: Int, write: Bool) -> String {
   if record == "" and write == false and hosted_types() {
     let kind = local_type(scope, name)
     if record_fields(kind) >= 0 { record = kind }
+    if node_name(member) == "length" {
+      if kind == "String" {
+        fail_hint(member, "String has no length field.", "Use length(" + name + ").")
+      }
+      if array_element(kind) != "" {
+        fail_hint(member, "Array has no length field.", "Use array_count(" + name + ").")
+      }
+    }
   }
   if record == "" { fail_type(node, "Fields can only be accessed through an each item.") }
   let kind = field_type(record, node_name(member))
@@ -291,13 +306,13 @@ fn check_propagation(node: Int, scope: Int) -> String {
   let operand = check_node(node_child(node, "value"), scope, true)
   let cases = choice_cases(operand)
   if cases < 0 or group_size(cases) != 2 {
-    fail_type(node, "? needs a choice with a success case and one error case.")
+    fail_hint(node, "? needs a choice with a success case and one error case.", choice_hint(operand))
   }
 
   let result = function_result(scope)
   let destination = choice_cases(result)
   if destination < 0 {
-    fail_type(node, "? needs a function that returns a choice.")
+    fail_hint(node, "? needs a function that returns a choice.", "Return a choice with an error payload matching " + operand + ". " + choice_hint(operand))
   }
 
   let success = group_item(cases, 0)
@@ -308,13 +323,13 @@ fn check_propagation(node: Int, scope: Int) -> String {
   while index < group_size(destination) {
     let candidate = group_item(destination, index)
     if parameter_type(candidate) == error {
-      if target != "" { fail_type(node, "? has more than one matching error case in " + result + ".") }
+      if target != "" { fail_hint(node, "? has more than one matching error case in " + result + ".", choice_hint(operand) + " " + choice_hint(result)) }
       target = node_name(candidate)
     }
     index = index + 1
   }
 
-  if target == "" { fail_type(node, "Cannot propagate " + error + " into " + result + ".") }
+  if target == "" { fail_hint(node, "Cannot propagate " + error + " into " + result + ".", choice_hint(operand) + " " + choice_hint(result)) }
   remember_propagation(node, node_name(success), node_name(failure), target)
   parameter_type(success)
 }

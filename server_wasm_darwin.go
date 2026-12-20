@@ -30,6 +30,10 @@ type wasmImport struct {
 	wasmSignature
 	Module, Name, Kind, Field, CaseName string
 	Cases                               []string
+	Token                               struct {
+		Line, Column int
+		Value        string
+	}
 }
 
 type serverImage struct {
@@ -82,7 +86,12 @@ func (pool *requestWorkers) link(ctx context.Context) error {
 	builders := map[string]wazero.HostModuleBuilder{}
 	for _, binding := range pool.program.Imports {
 		if binding.Kind == "external" && !serverStorageBinding(binding.Name) {
-			return fmt.Errorf("Missing host binding %s.", binding.Name)
+			return &buildDiagnostic{
+				File: "server.fl", Line: binding.Token.Line, Column: binding.Token.Column,
+				EndColumn: binding.Token.Column + len(binding.Token.Value), Severity: "error",
+				Message: fmt.Sprintf("Missing host binding %s.", binding.Name),
+				Hint:    "Use a binding provided by the Flint server runtime or remove the extern declaration.",
+			}
 		}
 		builder := builders[binding.Module]
 		if builder == nil {
@@ -111,7 +120,7 @@ func (pool *requestWorkers) link(ctx context.Context) error {
 func serverStorageBinding(name string) bool {
 	switch name {
 	case "new_id", "utc_now", "storage_exists", "storage_write", "storage_list",
-		"sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_get", "sqlite_update":
+		"sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_params", "sqlite_bind", "sqlite_get", "sqlite_update":
 		return true
 	default:
 		return false
@@ -312,6 +321,12 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 	case "get":
 		result = arg(0).(map[string]any)[binding.Field]
 	case "external":
+		switch binding.Name {
+		case "sqlite_params":
+			return call.encode(binding.Result, []any{arg(0)})
+		case "sqlite_bind":
+			return call.encode(binding.Result, append(slices.Clone(arg(0).([]any)), arg(1)))
+		}
 		raw := make([]json.RawMessage, len(binding.Params))
 		for i := range raw {
 			var err error

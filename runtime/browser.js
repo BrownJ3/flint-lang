@@ -5,6 +5,24 @@ let program;
 let nextId = 0;
 const node = id => document.getElementById(id);
 
+const urlAttributes = new Set(['href', 'src', 'action', 'formaction']);
+
+// Parse like the browser does, so whitespace, control characters, and letter case cannot hide a script URL.
+function isScriptUrl(value) {
+  try {
+    return new URL(value, document.baseURI).protocol === 'javascript:';
+  } catch {
+    return false;
+  }
+}
+
+function setAttribute(id, name, value) {
+  const blocked = urlAttributes.has(name.toLowerCase()) && isScriptUrl(value);
+  const changed = change(id, target => blocked ? target.removeAttribute(name) : target.setAttribute(name, value));
+  if (blocked) console.warn('Flint blocked a javascript: URL in ' + name + '.');
+  return changed && !blocked;
+}
+
 function change(id, operation) {
   const target = node(id);
   if (!target) return false;
@@ -138,6 +156,7 @@ const dom = {
     return true;
   },
   query_text: name => new URLSearchParams(window.location.search).get(name) ?? '',
+  url_encode: value => encodeURIComponent(value),
   form_error(id, field, message) {
     const binding = boundForms.get(id);
     return binding ? boundFieldError(binding, field, message) : false;
@@ -150,7 +169,7 @@ const dom = {
     node(parent).append(child);
     return child.id;
   },
-  attribute(id, name, value) { return change(id, target => target.setAttribute(name, value)); },
+  attribute: setAttribute,
   remove(id) { return change(id, target => target.remove()); },
   set_text(id, content) { return change(id, target => { target.textContent = content; }); },
   text_value(id) { return node(id).value; },

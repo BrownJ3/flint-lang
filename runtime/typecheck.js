@@ -1,6 +1,6 @@
 'use strict';
 
-function typeBridge(context) {
+function typeBridge(context, fail) {
   const nodes = [];
   const ids = new WeakMap();
   const groups = [];
@@ -19,9 +19,8 @@ function typeBridge(context) {
   const transform = scope => scopes.push(scope) - 1;
   const local = (scope, name) => scopes[scope].locals.get(name);
   const list = (scope, name) => scopes[scope].lists.get(name);
-  function diagnostic(node, message) {
-    const at = token(nodes[node]);
-    throw new SyntaxError('Line ' + at.line + ', column ' + at.column + ': ' + message);
+  function diagnostic(node, message, hint) {
+    fail(token(nodes[node]), message, hint);
   }
 
   return {
@@ -50,6 +49,13 @@ function typeBridge(context) {
       group_size: handle => groups[handle].length,
       group_item: (handle, index) => id(groups[handle][index]),
       fail_type: diagnostic,
+      fail_hint: diagnostic,
+      choice_hint(kind) {
+        const variants = choiceTypes.get(kind);
+        return variants
+          ? kind + ' cases: ' + [...variants].map(([tag, field]) => tag + ': ' + field.type).join(', ') + '.'
+          : 'Found ' + kind + '.';
+      },
       remember_propagation(handle, success, failure, target) {
         propagations.set(nodes[handle], { success, failure, target });
         return true;
@@ -117,7 +123,7 @@ function bootstrapTypeChecker(source, seedCompiler, hosted) {
     [name, (...args) => active[name](...args)]));
   const checker = hosted.load(source, seedCompiler, bindings);
   return context => {
-    const bridge = typeBridge(context);
+    const bridge = typeBridge(context, seedCompiler.diagnostic);
     const previous = active;
     active = bridge.bindings;
     try {

@@ -258,7 +258,7 @@ func (db *sqliteDB) call(operation string, args []json.RawMessage) (any, error) 
 	var first string
 	expected := 1
 	switch operation {
-	case "sqlite_save":
+	case "sqlite_save", "sqlite_query_params":
 		expected = 2
 	case "sqlite_update":
 		expected = 4
@@ -266,8 +266,15 @@ func (db *sqliteDB) call(operation string, args []json.RawMessage) (any, error) 
 	if len(args) != expected || json.Unmarshal(args[0], &first) != nil {
 		return nil, fmt.Errorf("invalid arguments to %s", operation)
 	}
-	if operation == "sqlite_query" {
+	switch operation {
+	case "sqlite_query":
 		return db.run(first, true)
+	case "sqlite_query_params":
+		var values []string
+		if err := json.Unmarshal(args[1], &values); err != nil || values == nil {
+			return nil, errors.New("sqlite_query_params requires an array of text parameters")
+		}
+		return db.run(first, true, values...)
 	}
 	if !recordKey.MatchString(first) {
 		if operation == "sqlite_get" {

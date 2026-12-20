@@ -69,3 +69,30 @@ func TestSQLiteMigrationRetriesWithoutLosingEdits(t *testing.T) {
 		t.Fatalf("legacy file now contains %s, %v", legacy, err)
 	}
 }
+
+func TestSQLiteQueryBindsTextInOrder(t *testing.T) {
+	db, err := openSQLite(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.close()
+
+	const title = "O'Reilly & 100%_ ready"
+	const sql = "SELECT json_object('title', ?1, 'category', ?2)"
+	rows, err := db.call("sqlite_query_params", []json.RawMessage{
+		[]byte(`"` + sql + `"`),
+		[]byte(`["` + title + `","Open"]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := rows.([]json.RawMessage)
+	const expected = `{"title":"` + title + `","category":"Open"}`
+	if len(result) != 1 || string(result[0]) != expected {
+		t.Fatalf("bound result = %s, want %s", result, expected)
+	}
+
+	if _, err := db.call("sqlite_query_params", []json.RawMessage{[]byte(`"` + sql + `"`), []byte(`["missing second value"]`)}); err == nil {
+		t.Fatal("query accepted too few parameters")
+	}
+}

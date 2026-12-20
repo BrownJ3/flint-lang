@@ -24,9 +24,13 @@ choice SaveResult {
 }
 
 server fn list_issues(open_only: Bool) -> Array[Issue] {
-  let order = " ORDER BY json_extract(record, '$.updated_at') DESC, id"
-  let filter = if open_only { " WHERE json_extract(record, '$.draft.closed') = 0" } else { "" }
-  sqlite_query("SELECT record FROM records" + filter + order)
+  search_issues(open_only, "")
+}
+
+server fn search_issues(open_only: Bool, title: String) -> Array[Issue] {
+  let sql = "SELECT record FROM records WHERE instr(lower(json_extract(record, '$.draft.title')), lower(?1)) > 0 AND (?2 = '0' OR json_extract(record, '$.draft.closed') = 0) ORDER BY json_extract(record, '$.updated_at') DESC, id"
+  let open = if open_only { "1" } else { "0" }
+  sqlite_query_params(sql, sqlite_bind(sqlite_params(trim(title)), open))
 }
 
 server fn get_issue(id: String) -> Array[Issue] {
