@@ -1,12 +1,14 @@
 # Flint
 
-**A typed language for building the browser and server together.**
+**One typed web app, from browser form to server function.**
 
-Write a page, bind a form to a record, and call a server function in Flint. Both sides compile to WebAssembly. Change the record and the compiler checks the browser and server against it. Save a fix and the preview reloads with your saved data intact.
+Flint is an experimental language for building small full-stack web apps. Define your data once, bind a browser form to it, and call the server through a typed Flint function. Both sides compile to WebAssembly.
 
-## What it feels like
+## Why Flint?
 
-Here is the browser-side call from the [Feedback example](feedback/browser.fl). The form supplies a typed `Submission`. The `?` returns a typed validation error early, and `submit` calls the [server function](feedback/server.fl).
+Adding a required field usually means keeping the form, validation, request, and server in sync. In Flint, the browser and server share the record and validation. If an edit leaves a form label or constructor behind, the compiler points to the file and line. Save the fix and the preview reloads with your saved records intact.
+
+Here is the browser-side call from the [Feedback app](feedback/browser.fl). The form supplies a typed `Submission`. The `?` returns a validation error early, and `submit(clean)` calls the [Flint server function](feedback/server.fl).
 
 ```flint
 fn send_feedback(input: Submission) -> SubmitResult {
@@ -15,42 +17,45 @@ fn send_feedback(input: Submission) -> SubmitResult {
 }
 ```
 
-- **One record across the boundary.** The browser form, shared validation, and server function use the same field names and types.
-- **Short feedback loop.** Save a source edit to refresh the preview. A compile error points to the file, line, and column while the last working preview stays visible.
-- **Local persistence.** Feedback saves to disk. The issue tracker uses SQLite and detects conflicting edits.
+## Quickstart
 
-## Run it locally
-
-On macOS with Go 1.26 or newer and the macOS command line tools:
+You need **macOS**, **Go 1.26 or newer**, the **macOS command line tools**, and **Chrome**. If the command line tools are missing, install them with `xcode-select --install`. The first run builds the standalone Flint executable.
 
 ```sh
-git clone https://github.com/BrownJ3/flint.git
-cd flint
+git clone https://github.com/BrownJ3/flint-lang.git
+cd flint-lang
 ./flint dev feedback
 ```
 
-Open [localhost:8787](http://127.0.0.1:8787/) in Chrome. Save a session, change the heading in [feedback/browser.fl](feedback/browser.fl), and save the file. The heading updates and the session stays in the list.
+1. Open [localhost:8787](http://127.0.0.1:8787/) and save a playtest session. It appears in **Saved sessions**.
+2. Change the **Record a session** heading in [feedback/browser.fl](feedback/browser.fl) and save the file. The page reloads with the new heading and your session stays in the list.
+3. Try the [required-field walkthrough](feedback/README.md#add-a-required-field) in a scratch copy to see a compile error and fix it in the running preview.
 
-![Flint's feedback preview showing the new Device field alongside older and newer saved sessions](docs/feedback-preview.png)
+If port 8787 is busy, run `FLINT_PORT=8790 ./flint dev feedback` and open [localhost:8790](http://127.0.0.1:8790/). Feedback is stored under `feedback/data/` by default.
 
-Try the [required-field walkthrough](feedback/README.md#add-a-required-field) to see Flint catch an incomplete edit across the browser and server, then recover automatically when you fix it.
+![Flint Feedback after the walkthrough. The new Device input appears alongside a saved session with a device and an older session with a fallback value.](docs/feedback-preview.png)
 
-## Explore the examples
+## Build your own app
 
-| App | Run | What it shows |
-| --- | --- | --- |
-| [Hello](examples/hello) | `./flint dev examples/hello` | A Flint page calling a typed server function |
-| [Feedback](feedback) | `./flint dev feedback` | Typed forms, shared validation, and live reload |
-| [Issue Tracker](issues) | `FLINT_PORT=8789 ./flint dev issues` | SQLite, filtering, and edit conflicts |
+```sh
+./flint new my-app
+FLINT_PORT=8791 ./flint dev my-app
+```
 
-Start from a template with `./flint new my-app`, then run `./flint dev my-app`. Each app starts with `browser.fl` and `server.fl`.
+Open [localhost:8791](http://127.0.0.1:8791/). The starter app has two files. `browser.fl` builds the page and handles form events. `server.fl` defines shared types, validation, and storage-backed server functions. Use `./flint run my-app` to serve a fixed build.
+
+| Example | What it shows |
+| --- | --- |
+| [Hello](examples/hello) | A page calling a typed server function |
+| [Feedback](feedback) | Typed forms, shared validation, and live reload |
+| [Issue Tracker](issues) | SQLite, filtering, and edit conflicts |
 
 ## Project status
 
-Flint is an early prototype. The standalone runtime has been tested on Apple silicon with Chrome and serves apps on localhost. The current compiler includes Flint-written lexer, parser, type checker, and WebAssembly backend stages.
+Flint is an early prototype. The standalone runtime has been tested on Apple silicon with Chrome and serves apps on localhost. The compiler includes Flint-written lexer, parser, type checker, and WebAssembly backend stages.
 
 [Language](docs/language.md) · [Runtime](docs/runtime.md) · [Compiler and tests](docs/compiler.md) · [VS Code syntax highlighting](editors/vscode/README.md)
 
 ## License
 
-Flint is licensed under [Apache License 2.0](LICENSE). Copyright 2026 Josh Brown and Flint contributors.
+[Apache License 2.0](LICENSE). Copyright 2026 Josh Brown and Flint contributors.

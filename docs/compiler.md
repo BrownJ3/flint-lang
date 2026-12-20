@@ -10,4 +10,10 @@ Open the [Sprite Lab](../experiments/sprites/sprite-lab.html) in a WebGL2 browse
 
 ## Check the repository
 
-Run `go test ./...` for native runtime tests and `node --test compiler.test.js tests/*.test.js` for compiler and app tests.
+Run `go test ./...` for native runtime tests. For compiler and browser binding tests, use Node.js 24 with WebAssembly JavaScript Promise Integration:
+
+```sh
+node --test compiler.test.js tests/*.test.js
+```
+
+The feedback tests call across the WebAssembly boundary. Check that `node -p 'typeof WebAssembly.Suspending'` prints `function`.
