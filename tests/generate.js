@@ -12,6 +12,7 @@ function generateProgram(seed) {
   const records = {
     Mixed: [['flag', 'Bool'], ['ratio', 'Float'], ['count', 'Int'], ['name', 'String']],
     Pair: [['first', 'Int'], ['second', 'Float']],
+    Dot: [['on', 'Bool'], ['label', 'String'], ['pairs', 'Array[Pair]']],
     Nest: [['pair', 'Pair'], ['size', 'Float'], ['outcome', 'Outcome'], ['mixed', 'Mixed']],
     Twig: [['left', 'Tree'], ['right', 'Tree']],
     Shelf: [['label', 'String'], ['pairs', 'Array[Pair]'], ['ratios', 'Array[Float]'], ['last', 'Outcome']],
@@ -23,7 +24,7 @@ function generateProgram(seed) {
     Checked: [['good', 'Pair'], ['problem', 'Mixed']]
   };
   const scalars = ['Int', 'Float', 'Bool', 'String'];
-  const lists = ['Pair', 'Outcome', 'Tree', 'Float', 'Int', 'Bool', 'String', 'Array[Float]', 'Int?', 'Float?', 'Pair?'].map(type => 'Array[' + type + ']');
+  const lists = ['Pair', 'Dot', 'Twig', 'Mixed', 'Dot?', 'Outcome', 'Tree', 'Float', 'Int', 'Bool', 'String', 'Array[Float]', 'Int?', 'Float?', 'Pair?'].map(type => 'Array[' + type + ']');
   const optionals = [...scalars, 'Pair', 'Tree', 'Outcome', 'Array[Float]', 'Array[Pair]'].map(type => type + '?');
   const all = [...scalars, ...optionals, ...Object.keys(records), ...Object.keys(choices), ...lists];
   // A tree usually ends at a leaf, so recursive values stay small.

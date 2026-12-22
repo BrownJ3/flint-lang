@@ -46,7 +46,7 @@ test('feedback server and page compile to the same modules through the Flint lex
   const shared = stageOne.browserInterface(server);
   assert.equal(shared, reference.browserInterface(server));
   for (const [target, input] of [['server', server], ['browser', shared + '\n' + browser]]) {
-    const options = { host: true, target };
+    const options = { host: true, target, wraps: true };
     assert.deepEqual(stageOne.compileGame(input, options).bytes, reference.compileGame(input, options).bytes);
   }
 });
@@ -86,7 +86,7 @@ test('the Flint expression parser rebuilds itself and the feedback modules ident
   for (const [target, source] of [
     ['server', standaloneExpressions], ['server', server], ['browser', shared + '\n' + browser]
   ]) {
-    const options = { host: true, target };
+    const options = { host: true, target, wraps: true };
     const actual = stageTwo.compileGame(source, options);
     const expected = reference.compileGame(source, options);
     assert.deepEqual(actual.bytes, expected.bytes);
@@ -109,7 +109,7 @@ test('the full Flint parser rebuilds the compiler frontend and feedback modules'
     ['browser', shared + '\n' + read('feedback/browser.fl')],
     ['browser', read('std/browser.fl')]
   ]) {
-    const options = { host: true, target };
+    const options = { host: true, target, wraps: true };
     const result = stageThree.compileGame(input, options);
     const expected = stageTwo.compileGame(input, options);
     assert.deepEqual(result.bytes, expected.bytes);
@@ -180,7 +180,7 @@ test('the Flint checker rebuilds itself and agrees on the compiled feedback modu
   const server = read('feedback/server.fl');
   const browser = stageFour.browserInterface(server) + '\n' + read('feedback/browser.fl');
   for (const [target, input] of [['server', typeSource], ['server', server], ['browser', browser]]) {
-    const options = { host: true, target };
+    const options = { host: true, target, wraps: true };
     assert.deepEqual(stageFour.compileGame(input, options).bytes, stageThree.compileGame(input, options).bytes);
   }
 });
@@ -228,7 +228,7 @@ test('Flint emits byte-identical feedback modules and rebuilds its WebAssembly b
   const server = read('feedback/server.fl');
   const browser = stageFive.browserInterface(server) + '\n' + read('feedback/browser.fl');
   for (const [target, input] of [['server', server], ['browser', browser], ['server', wasmSource]]) {
-    const options = { host: true, target };
+    const options = { host: true, target, wraps: true };
     const result = stageFive.compileGame(input, options);
     const expected = stageFour.compileGame(input, options);
     assert(WebAssembly.validate(result.bytes));
@@ -313,7 +313,7 @@ fn loop_return() -> Int {
   0
 }
 `;
-  const options = { host: true };
+  const options = { host: true, wraps: true };
   const result = stageFive.compileGame(input, options);
   const expected = stageFour.compileGame(input, options);
   assert.deepEqual(result.bytes, expected.bytes);
@@ -363,7 +363,7 @@ fn run(ok: Bool) -> Outcome {
   finished(store_number(number))
 }
 `;
-  const options = { host: true };
+  const options = { host: true, wraps: true };
   const result = stageFive.compileGame(input, options);
   assert.deepEqual(result.bytes, stageFour.compileGame(input, options).bytes);
   assert(WebAssembly.validate(result.bytes));

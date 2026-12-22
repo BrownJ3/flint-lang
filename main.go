@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -58,8 +57,11 @@ func start(args []string) error {
 	if built == nil {
 		return run(args)
 	}
+	if len(args) == 2 && args[0] == "backup" {
+		return backupCommand("data", args[1])
+	}
 	if len(args) != 0 {
-		return errors.New("This is a built Flint app. Start it with no arguments. It uses FLINT_HOST, FLINT_PORT, FLINT_DATA_DIR, and FLINT_WORKERS.")
+		return errors.New("This is a built Flint app. Start it with no arguments. To back up its data, use: backup <new-folder>")
 	}
 	return serve("data", func(builder *appBuilder) (http.Handler, func(), string, error) {
 		app := built.server()
@@ -71,7 +73,10 @@ func start(args []string) error {
 }
 
 func run(args []string) error {
-	const usage = "Usage:\n  flint new <app-directory>\n  flint run <app-directory>\n  flint dev <app-directory>\n  flint check <app-directory> [--json]\n  flint build <app-directory> [-o <file>] [--target <system>/<processor>]"
+	const usage = "Usage:\n  flint new <app-directory>\n  flint run <app-directory>\n  flint dev <app-directory>\n  flint check <app-directory> [--json]\n  flint build <app-directory> [-o <file>] [--target <system>/<processor>]\n  flint backup <app-directory> <new-folder>"
+	if len(args) == 3 && args[0] == "backup" {
+		return backupCommand(filepath.Join(args[1], "data"), args[2])
+	}
 	if len(args) > 0 && args[0] == "check" {
 		return checkApp(args[1:], os.Stdout, os.Stderr)
 	}
@@ -154,11 +159,13 @@ func serve(directory string, prepare func(*appBuilder) (http.Handler, func(), st
 		return err
 	}
 	defer stop()
+	guard, err := newSiteGuard(handler, os.Getenv("FLINT_SITE"), os.Getenv("FLINT_HOST") != "")
+	if err != nil {
+		return err
+	}
 	fmt.Printf("%s http://%s/\n", message, listener.Addr())
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
-	err = server.Serve(listener)
-	_ = server.Shutdown(context.Background())
-	return err
+	server := &http.Server{Handler: guard, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
+	return serveUntilStopped(server, listener)
 }
 
 // heapFloor is never read or written, so it takes address space but no real memory.
@@ -347,7 +354,7 @@ func (app *runtimeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	file, found := app.assets[r.URL.Path]
-	if r.Method != http.MethodGet || !found {
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || !found {
 		fail(w, 404, "Page not found.")
 		return
 	}
@@ -369,8 +376,9 @@ func (app *runtimeServer) rpc(w http.ResponseWriter, r *http.Request, route stri
 		fail(w, 422, "Send a list of arguments.")
 		return
 	}
-	reply, err := app.workers.call(r.Context(), route, args)
-	answer(w, reply, err)
+	app.answer(w, r, route, 1, func(ctx context.Context) (rpcReply, error) {
+		return app.workers.call(ctx, route, args)
+	})
 }
 
 // rpcBatch runs the calls of one together block.
@@ -390,8 +398,13 @@ func (app *runtimeServer) rpcBatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	reply, err := app.workers.batch(r.Context(), calls)
-	answer(w, reply, err)
+	names := make([]string, len(calls))
+	for i, call := range calls {
+		names[i] = call.route
+	}
+	app.answer(w, r, strings.Join(names, "+"), len(calls), func(ctx context.Context) (rpcReply, error) {
+		return app.workers.batch(ctx, calls)
+	})
 }
 
 // readJSON checks a call's method, type, and size. It has already replied when ok is false.
@@ -424,19 +437,46 @@ func readJSON(w http.ResponseWriter, r *http.Request, limit int64) (payload []by
 	return payload, true
 }
 
-func answer(w http.ResponseWriter, reply rpcReply, err error) {
+// answer runs calls for one visitor and sends their reply. A failure goes in the log with the same number
+// that the visitor sees.
+func (app *runtimeServer) answer(w http.ResponseWriter, r *http.Request, name string, calls int, run func(context.Context) (rpcReply, error)) {
+	started, id := time.Now(), w.Header().Get("X-Request-Id")
+	number := ""
+	if id != "" {
+		number = " Request number: " + id + "."
+	}
+	guests := &app.workers.visitors
+	address := guests.address(r)
+	guest, welcome := guests.enter(address, calls, cap(app.workers.cpu))
+	if !welcome {
+		failures.refused(http.StatusTooManyRequests, fmt.Errorf("one address already has %d calls running. Behind a proxy, set FLINT_VISITOR_HEADER", maxVisitorCalls))
+		w.Header().Set("Retry-After", "1")
+		fail(w, http.StatusTooManyRequests, "Too many requests at once. Try again shortly.")
+		return
+	}
+	defer guests.leave(address, calls)
+	ctx := r.Context()
+	if guest != nil {
+		ctx = context.WithValue(ctx, visitorContextKey{}, guest)
+	}
+	reply, err := run(ctx)
 	if errors.Is(err, errRuntimeBusy) {
+		failures.refused(http.StatusServiceUnavailable, err)
 		w.Header().Set("Retry-After", "1")
 		fail(w, http.StatusServiceUnavailable, "Flint is busy. Try again shortly.")
 		return
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		fail(w, http.StatusGatewayTimeout, "Flint request timed out.")
+		failures.call(id, name, http.StatusGatewayTimeout, started, err)
+		fail(w, http.StatusGatewayTimeout, "Flint request timed out."+number)
 		return
 	}
 	if err != nil {
-		log.Print(err)
-		fail(w, 500, "Flint could not handle the request.")
+		// A visitor who left can't read the reply, and nothing went wrong here.
+		if r.Context().Err() == nil {
+			failures.call(id, name, 500, started, err)
+		}
+		fail(w, 500, "Flint could not handle the request."+number)
 		return
 	}
 	if reply.Typed {

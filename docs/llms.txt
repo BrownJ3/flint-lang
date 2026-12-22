@@ -6,7 +6,7 @@ Run `flint check . --json` from the app directory (or run `./flint check <app> -
 
 - Write browser.fl and server.fl. server.fl contains shared types, validation, and server fn endpoints. browser.fl defines fn mount() -> Bool and calls server functions directly with typed arguments. Server externs, server endpoint bodies, comments, and helpers that browser.fl never calls or names as event handlers stay on the server. A helper that browser.fl calls is public; never put secrets in it.
 - New code uses fn name(arg: Type) -> Type { ... }. End statements with a line break. The last expression is the result. return value exits early.
-- Types: Int (signed 32-bit), Float, Bool, String, Array[T], named records and choices. Use true and false. Boolean operators are and and or. Arithmetic operands must have the same numeric type. Use + for String concatenation.
+- Types: Int (signed 32-bit; a result that doesn't fit stops the call with an error), Float, Bool, String, Array[T], named records and choices. Use true and false. Boolean operators are and and or. Arithmetic operands must have the same numeric type. Use + for String concatenation.
 - let name = value declares an immutable local. var name = value declares a mutable local. Add a type with let name: Type = value; it is required when the value is [] and nothing else gives the type. name = next updates a var of the same type. Parameters are immutable. Locals have block scope; shadowing a visible name is an error.
 - type Person { name: String } declares a record. Person("Ada") constructs it in field order. Read a field with person.name.
 - choice Lookup { found: Person
@@ -38,6 +38,7 @@ utc_now() -> String
 storage_write(key: String, record: Record) -> Bool
 storage_list(defaults: Record, sort_field: String, legacy_sort_field: String) -> Array[Record]
 storage_exists(key: String) -> Bool
+storage_delete(key: String) -> Bool
 
 std.sqlite
 Server only. The database stores one imported record type in records(id, record). SELECT one JSON record column. Use fixed SQL with ?1, ?2, etc. and bind request values separately with sqlite_query_params.
@@ -52,6 +53,11 @@ sqlite_query_params(sql: String, params: Array[String]) -> Array[Record]
 sqlite_get(key: String) -> Array[Record]
 sqlite_find(key: String) -> Record?
 sqlite_update(key: String, version_field: String, expected: String, record: Record) -> Bool
+sqlite_delete(key: String) -> Bool
+sqlite_begin() -> Bool
+sqlite_commit() -> Bool
+sqlite_rollback() -> Bool
+Between sqlite_begin() and sqlite_commit(), changes are kept together or not at all. sqlite_commit returns false and keeps nothing if a sqlite_save or sqlite_update in between returned false. Every path must reach sqlite_commit or sqlite_rollback, or the call fails. Don't call services or wait_ms in between.
 
 std.http
 Server only. Calls other services. HttpResult is received(reply: HttpReply) for any HTTP code, or no_reply(reason: String) for a timeout, private address, or other failure; match both. HttpReply has code: Int and body: String. HttpHeader(name, value) sets a header. Requests stop after 3 seconds. Requests inside a server-side together block run at the same time. secret reads an environment variable; never return it to the browser.

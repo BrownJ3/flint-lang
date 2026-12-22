@@ -66,7 +66,7 @@ defmodule Compare.Router do
 
   defp records(i, rounds, total) do
     {:move, point} = {:move, %{x: i, y: 2}}
-    total = wrap(total + point.x - point.y)
+    total = wrap(point.x - point.y - total)
     records(i + 1, rounds, total)
   end
 

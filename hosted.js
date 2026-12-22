@@ -83,29 +83,41 @@ const FlintHosted = (() => {
         const element = program.arrays.get(type);
         if (element) {
           if (!value.length) return 0;
-          const stored = value.items.map(item => place(element, item));
-          const size = element === 'Float' ? 8 : 4;
+          const row = program.layouts.get(element)?.row;
+          const stored = value.items.map(item => row ? placeFields(element, item) : place(element, item));
+          const size = itemSize(element);
           const address = instance.exports['flint:allocate'](16 + Math.ceil(stored.length * size / 8) * 8);
           const data = memory();
           [stored.length, address + 8, stored.length, stored.length].forEach((part, index) => data.setInt32(address + 4 * index, part, true));
           stored.forEach((item, index) => {
-            if (size === 8) data.setFloat64(address + 16 + 8 * index, item, true);
+            if (row) fill(element, address + 16 + size * index, item);
+            else if (size === 8) data.setFloat64(address + 16 + 8 * index, item, true);
             else data.setInt32(address + 16 + 4 * index, item, true);
           });
           return address;
         }
         const layout = program.layouts.get(type);
         if (!layout) return store(type, value);
-        const fields = layout.choice ? layout.fields.filter(field => field.name === value.case) : layout.fields;
-        const stored = fields.map(field => place(field.type, layout.choice ? value.value : value[field.name]));
+        const stored = placeFields(type, value);
         const address = instance.exports['flint:allocate'](layout.size);
+        fill(type, address, stored, value.case);
+        return address;
+      }
+      const itemSize = element => program.layouts.get(element)?.row || (element === 'Float' ? 8 : 4);
+      const fieldsOf = (layout, name) => layout.choice ? layout.fields.filter(field => field.name === name) : layout.fields;
+      function placeFields(type, value) {
+        const layout = program.layouts.get(type);
+        return fieldsOf(layout, value.case).map(field => place(field.type, layout.choice ? value.value : value[field.name]));
+      }
+      function fill(type, address, stored, name) {
+        const layout = program.layouts.get(type);
+        const fields = fieldsOf(layout, name);
         const data = memory();
         if (layout.choice) data.setInt32(address, layout.fields.indexOf(fields[0]), true);
         fields.forEach((field, index) => {
           if (field.type === 'Float') data.setFloat64(address + field.offset, stored[index], true);
           else data.setInt32(address + field.offset, stored[index], true);
         });
-        return address;
       }
       const readAt = (type, address) => reveal(type, decode(type, type === 'Float'
         ? memory().getFloat64(address, true) : memory().getInt32(address, true)));
@@ -177,10 +189,11 @@ const FlintHosted = (() => {
         }
         const element = program.arrays.get(type);
         if (element && program.layouts) {
-          const size = element === 'Float' ? 8 : 4;
+          const size = itemSize(element);
+          const row = program.layouts.get(element)?.row && program.layouts.get(element);
           const start = value && memory().getInt32(value + 4, true) + 8;
           return Object.freeze(Array.from({ length: value && memory().getInt32(value, true) },
-            (_, index) => readAt(element, start + size * index)));
+            (_, index) => row ? readValue(row, start + size * index) : readAt(element, start + size * index)));
         }
         if (element) return Object.freeze(value.items.slice(0, value.length).map(item => reveal(element, item)));
         const layout = program.layouts?.get(type);
@@ -232,7 +245,11 @@ const FlintHosted = (() => {
       function explain(error) {
         const failure = instance.exports['flint:failure']?.value;
         if (failure === 1) return new RangeError('This call needs more memory than the 256 MB limit.');
-        return failure === 2 ? new RangeError('Flint array index is out of bounds.') : error;
+        if (failure === 2) return new RangeError('Flint array index is out of bounds.');
+        // With values outside memory there is no such global, and only a number that doesn't fit stops here.
+        const trap = error?.name === 'RuntimeError' || /^wasm error: /.test(error?.message) ? error.message : '';
+        return failure === 3 || (failure === undefined && /unreachable/i.test(trap)) || /integer overflow|unrepresentable/i.test(trap)
+          ? new RangeError('A whole number went past the largest or smallest Int, 2,147,483,647 or -2,147,483,648.') : error;
       }
 
       const imports = { flint: Object.create(null), host: Object.create(null), remote: Object.create(null) };

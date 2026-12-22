@@ -48,18 +48,29 @@ test('the list fixtures give the same results in memory', () => {
 
 test('generated programs give the same results with values outside and inside memory', () => {
   const programs = Number(process.env.FLINT_PROGRAMS ?? 60);
-  let calls = 0;
+  let calls = 0, overflows = 0;
   for (let index = 0; index < programs; index++) {
     const program = generateProgram(index);
     const before = hosted.load(program.source, compiler);
     // Start up to 800 bytes before the end of a page, so memory grows partway through the work.
     const after = hosted.load(program.source, compiler, {}, { memory: { start: 65536 - 8 * (index % 100 + 1) } });
+    // Many of these programs make numbers that don't fit, and both ways must stop at the same one.
+    const outcome = (app, name, args) => {
+      try {
+        return app.run(name, ...args);
+      } catch (error) {
+        if (!/whole number/.test(error.message)) throw error;
+        overflows++;
+        return 'overflow';
+      }
+    };
     for (const [name, args] of program.calls) {
-      assert.deepEqual(after.run(name, ...args), before.run(name, ...args), 'program ' + index + ' ' + name + JSON.stringify(args));
+      assert.deepEqual(outcome(after, name, args), outcome(before, name, args), 'program ' + index + ' ' + name + JSON.stringify(args));
       calls++;
     }
   }
   assert(calls > 0 && calls === programs * 15);
+  assert(overflows < calls, 'most calls finish');
 });
 
 const growth = `type Link { value: Int
@@ -445,6 +456,16 @@ ${rows}
   assert.equal(program.run('build'), 11000 * 10999 / 2);
 });
 
+test('sums share their temporary slots, however many a function has', () => {
+  const size = (sums, line) => compiler.compileGame('fn f(a: Int, b: Int) -> Int {\n  var total = 0\n' + line.repeat(sums) + '  total\n}', { host: true, memory: true }).bytes.length;
+  // Higher slot numbers take more bytes, so each sum costs the same only while they use the same slots.
+  // The lengths written before the code can grow by a few bytes.
+  for (const line of ['  total = a + b\n', '  total = a + 1\n', '  total = -a\n', '  total = (a + 1) * b * a * b\n']) {
+    const late = size(320, line) - size(300, line), early = size(30, line) - size(10, line);
+    assert(late - early < 10, line + late + ' ' + early);
+  }
+});
+
 const parts = `type Point { x: Int
   y: Int }
 type Named { name: String
@@ -540,4 +561,174 @@ fn far(turns: Int) -> Int {
   p.x
 }`);
   assert.equal(app.run('far', 100000000), 100000000);
+});
+
+const rows = `type Point { x: Int
+  y: Int }
+type Four { a: Int
+  b: String
+  c: Array[Point]
+  d: Bool }
+type Five { a: Int
+  b: Int
+  c: Int
+  d: Int
+  e: Int }
+fn points(size: Int) -> Array[Point] {
+  var all: Array[Point] = []
+  var i = 0
+  while i < size {
+    all = array_append(all, Point(i, i * 2))
+    i = i + 1
+  }
+  all
+}
+fn held(size: Int) -> Array[Point] {
+  let all = points(size)
+  let first = array_at(all, 0)
+  var last = first
+  for point in all { last = point }
+  let more = array_append(array_append(points(3), last), first)
+  let other = array_append(all, Point(-1, -2))
+  let another = array_append(all, Point(-3, -4))
+  [first, last, array_at(more, 3), array_at(more, 4), array_at(other, size), array_at(another, size)]
+}
+fn nested(size: Int) -> Array[Four] {
+  [Four(size, "one", points(size), true), Four(array_count([Point(1, 2), Point(3, 4)]), int_text(size), array_append(points(1), Point(array_count(points(2)), 9)), false)]
+}
+fn wide(size: Int) -> Array[Five] {
+  let five = Five(1, 2, 3, 4, size)
+  [five, five, Five(size, 0, 0, 0, 0)]
+}
+fn given(all: Array[Four], more: Array[Point]) -> Int {
+  var total = 0
+  for four in all {
+    for point in four.c { total = total + point.x * point.y }
+    if four.d { total = total + length(four.b) }
+  }
+  for point in array_append(more, Point(5, 5)) { total = total * 3 + point.x - point.y }
+  total
+}
+fn maybe(all: Array[Point], at: Int) -> Point? { array_get(all, at) }`;
+
+test('records held side by side in a list match records held by address', () => {
+  const given = [{ a: 1, b: 'é🙂', c: [{ x: 2, y: 3 }, { x: -4, y: 5 }], d: true }, { a: 0, b: '', c: [], d: false }];
+  const calls = [['points', 0], ['points', 9], ['held', 1], ['held', 4], ['held', 5], ['held', 3000], ['nested', 3], ['wide', 7],
+    ['given', given, [{ x: 8, y: 1 }]], ['given', [], []], ['maybe', given[0].c, 1], ['maybe', given[0].c, 2], ['maybe', given[0].c, -1]];
+  const outside = hosted.load(rows, compiler, {}, {});
+  for (const start of [8, 65400, 65520]) {
+    const app = hosted.load(rows, compiler, {}, { memory: { start } });
+    for (const [name, ...args] of calls) assert.deepEqual(app.run(name, ...args), outside.run(name, ...args), name + ' from ' + start);
+  }
+});
+
+test('a whole number that does not fit stops the call instead of changing its sign', () => {
+  const source = `fn add(a: Int, b: Int) -> Int { a + b }
+fn take(a: Int, b: Int) -> Int { a - b }
+fn times(a: Int, b: Int) -> Int { a * b }
+fn next(a: Int) -> Int { a + 1 }
+fn previous(a: Int) -> Int { a - 1 }
+fn flip(a: Int) -> Int { -a }
+fn share(a: Int, b: Int) -> Int { a / b }`;
+  const most = 2147483647, least = -2147483648;
+  const numbers = [0, 1, -1, 2, -2, 46340, 46341, -46341, 65536, 1073741824, -1073741824, most, least, most - 1, least + 1];
+  const right = { add: (a, b) => a + b, take: (a, b) => a - b, times: (a, b) => a * b };
+  for (const app of [hosted.load(source, compiler), inMemory(source)]) {
+    const check = (name, args, value) => {
+      if (value >= least && value <= most) assert.equal(app.run(name, ...args), value + 0, name + args);
+      else assert.throws(() => app.run(name, ...args), /A whole number went past/, name + args);
+    };
+    for (const a of numbers) {
+      for (const b of numbers) for (const [name, work] of Object.entries(right)) check(name, [a, b], work(a, b));
+      check('next', [a], a + 1);
+      check('previous', [a], a - 1);
+      check('flip', [a], 0 - a);
+    }
+    check('share', [least, -1], 2147483648);
+  }
+});
+
+test('a sum may pass the limit partway, and is right at the end or stops', () => {
+  const forms = ['a + b - c', 'a - b - c', 'a * b + c', 'a * b - c * a', 'a * b + b * c', 'a * b * c', 'a * b * c - a', 'a - (b - c * 3) * 2',
+    '-(a + b) + c', 'a * a + b * b + c * c', '(a + b) * (b + c)', '(a * b + c) / 7 + a', '-(a * b)', 'a + 2147483647 - b', 'a * 65536 * 65536 + b'];
+  const source = forms.map((form, index) => 'fn f' + index + '(a: Int, b: Int, c: Int) -> Int { ' + form + ' }').join('\n');
+  const most = 2147483647n, least = -2147483648n;
+  const numbers = [0, 1, -1, 3, -46341, 65536, 1073741824, 2147483647, -2147483648];
+  // The right answer when every part fits, and otherwise the parts that might be checked on the way.
+  const exact = forms.map(form => new Function('a', 'b', 'c', 'return ' + form.replace(/\d+/g, '$&n')));
+  let finished = 0;
+  for (const app of [hosted.load(source, compiler), inMemory(source)]) {
+    for (const a of numbers) for (const b of numbers) for (const c of numbers) forms.forEach((form, index) => {
+      const right = exact[index](BigInt(a), BigInt(b), BigInt(c));
+      let result;
+      try {
+        result = app.run('f' + index, a, b, c);
+      } catch (error) {
+        assert.match(error.message, /A whole number went past/);
+        // Only these forms have parts that are checked before the end.
+        if (![5, 6, 7, 8, 9, 10, 11, 14].includes(index)) assert(right > most || right < least, form + ' ' + [a, b, c]);
+        return;
+      }
+      assert.equal(BigInt(result), right, form + ' ' + [a, b, c]);
+      finished++;
+    });
+  }
+  assert(finished > 2000);
+});
+
+test('loop counters stop at the limit unless the loop itself keeps them below it', () => {
+  const source = `fn bounded(from: Int, limit: Int) -> Int {
+  var i = from
+  while i < limit { i = i + 1 }
+  i
+}
+fn down(from: Int, limit: Int) -> Int {
+  var i = from
+  while i > limit { i = i - 1 }
+  i
+}
+fn twice(from: Int) -> Int {
+  var i = from
+  while i < 2147483647 {
+    i = i + 1
+    i = i + 1
+  }
+  i
+}
+fn inner(from: Int) -> Int {
+  var i = from
+  while i < 2147483647 {
+    var j = 0
+    while j < 3 {
+      i = i + 1
+      j = j + 1
+    }
+  }
+  i
+}
+fn upTo(from: Int) -> Int {
+  var i = from
+  while i <= 2147483647 { i = i + 1 }
+  i
+}
+fn wrongWay(from: Int) -> Int {
+  var i = from
+  while i < 0 { i = i - 1 }
+  i
+}
+fn eitherWay(from: Int) -> Int {
+  var i = from
+  while i < 2147483647 or i > 5 { i = i + 1 }
+  i
+}`.replaceAll('upTo', 'up_to').replaceAll('wrongWay', 'wrong_way').replaceAll('eitherWay', 'either_way');
+  const most = 2147483647, least = -2147483648;
+  for (const app of [hosted.load(source, compiler), inMemory(source)]) {
+    assert.equal(app.run('bounded', most - 5, most), most);
+    assert.equal(app.run('down', least + 5, least), least);
+    assert.throws(() => app.run('twice', most - 5), /whole number/);
+    assert.throws(() => app.run('inner', most - 5), /whole number/);
+    assert.throws(() => app.run('up_to', most - 5), /whole number/);
+    assert.throws(() => app.run('wrong_way', least + 5), /whole number/);
+    assert.throws(() => app.run('either_way', most - 5), /whole number/);
+  }
 });

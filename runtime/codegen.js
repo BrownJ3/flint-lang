@@ -1,7 +1,7 @@
 'use strict';
 
 function outputBridge(context) {
-  const { functions, imports, signatures, hosted, frameLists, gameLists, checkedTypes, propagations, offset, builtins = [], heap } = context;
+  const { functions, imports, signatures, hosted, frameLists, gameLists, checkedTypes, propagations, offset, builtins = [], heap, checksNumbers = false } = context;
   const nodes = [];
   const ids = new WeakMap();
   const groups = [];
@@ -20,6 +20,7 @@ function outputBridge(context) {
   let localTypes = [];
   let makerSlots = new Map();
   let turnSlot = -1;
+  let sumSlots = new Map();
   // In memory, each literal is a finished string placed before the heap.
   const literalStart = heap?.literals ?? 0;
   const literalData = [];
@@ -60,6 +61,7 @@ function outputBridge(context) {
       if (Array.isArray(node)) { for (const part of node) pending.push(part); continue; }
       if (!node || typeof node !== 'object') continue;
       const name = token(node).value;
+      if (node.kind === 'while') findSafeSteps(node);
       if (node.kind === 'read') whole.add(name);
       if (node.kind === 'assign' || node.kind === 'let' || node.kind === 'var') {
         const entry = madeRecord(node.value);
@@ -74,6 +76,57 @@ function outputBridge(context) {
     }
     // Engines limit the slots in one function.
     return slots > spreadLimit ? new Set() : new Set([...found].filter(name => !whole.has(name)));
+  }
+
+  // Whole numbers are worked out in 64 bits and checked once at the end. A result this function gives as n
+  // is never past 2^n, so 63 is the most: 2^63 itself becomes a number that the check still refuses.
+  const wideSizes = new WeakMap();
+  const checkedParts = new WeakSet();
+  function wideSize(node) {
+    const op = token(node).value;
+    if (node.kind !== 'binary' || op === '/' || checkedTypes.get(node) !== 'Int') return 31;
+    if (!wideSizes.has(node)) {
+      const combine = (left, right) => op === '*' ? left + right : Math.max(left, right) + 1;
+      const size = combine(wideSize(node.left), wideSize(node.right));
+      // When the parts are too big together, each one is checked by itself first.
+      if (size > 63) checkedParts.add(node);
+      wideSizes.set(node, size > 63 ? combine(31, 31) : size);
+    }
+    return wideSizes.get(node);
+  }
+
+  // In while i < limit { ... i = i + 1 }, i is below another Int just before it goes up by one, so it
+  // always fits. That holds when nothing else in the loop changes i, and the step runs once a turn.
+  const safeSteps = new WeakSet();
+  function findSafeSteps(loop) {
+    const bounded = new Map();
+    const conditions = [loop.condition];
+    while (conditions.length) {
+      const node = conditions.pop(), op = token(node).value;
+      if (node.kind !== 'binary') continue;
+      if (op === 'and') conditions.push(node.left, node.right);
+      const ends = op === '<' ? [node.left, node.right] : op === '>' ? [node.right, node.left] : [];
+      ends.forEach((end, index) => { if (end.kind === 'read') bounded.set(token(end).value + '+-'[index], true); });
+    }
+    if (!bounded.size) return;
+    const changes = new Map();
+    const pending = [[loop.condition, false], ...loop.body.map(node => [node, false])];
+    while (pending.length) {
+      const [node, repeats] = pending.pop();
+      if (Array.isArray(node)) { for (const part of node) pending.push([part, repeats]); continue; }
+      if (!node || typeof node !== 'object') continue;
+      if (node.kind === 'assign') {
+        const name = token(node).value;
+        changes.set(name, changes.has(name) || repeats ? null : node.value);
+      }
+      const inner = repeats || ['while', 'for', 'each'].includes(node.kind);
+      for (const [key, part] of Object.entries(node)) if (key !== 'token' && part && typeof part === 'object') pending.push([part, inner]);
+    }
+    for (const [name, value] of changes) {
+      if (value?.kind === 'binary' && value.left.kind === 'read' && token(value.left).value === name &&
+          value.right.kind === 'literal' && token(value.right).value === '1' && checkedTypes.get(value) === 'Int' &&
+          bounded.has(name + token(value).value)) safeSteps.add(value);
+    }
   }
 
   return {
@@ -106,6 +159,10 @@ function outputBridge(context) {
       },
       builtin_offset: (index, param) => entries[index].offsets[param],
       heap_start: () => heap ? Math.max(heap.start, literalStart + literalData.length) : 0,
+      // Space before the literals for one small record on its way into a list.
+      row_scratch: () => literalStart - 16,
+      made_row: handle => Boolean(heap && madeRecord(nodes[handle]) && hosted.rowSize(madeRecord(nodes[handle]).result)),
+      row_size: kind => hosted.rowSize?.(kind) ?? 0,
       heap_pages: () => heap ? heap.pages + Math.ceil(literalData.length / 65536) : 0,
       literal_start: () => literalStart,
       literal_bytes: () => newBuffer([...literalData]),
@@ -151,7 +208,9 @@ function outputBridge(context) {
         localTypes = [];
         makerSlots = new Map();
         turnSlot = -1;
-        fieldNames = heap ? findFieldNames(fn.body) : new Set();
+        sumSlots = new Map();
+        fieldNames = findFieldNames(fn.body);
+        if (!heap) fieldNames = new Set();
         regions = [{ lowest: Infinity, allocates: false }];
         params = fn.params;
         paramCount = params.length;
@@ -218,6 +277,12 @@ function outputBridge(context) {
         }
         return makerSlots.get(index);
       },
+      // A sum needs these only while its result is checked, so every sum in a function shares them. With
+      // slots of their own, a function with thousands of sums took gigabytes for the browser to load.
+      sum_slot(name, kind) {
+        if (!sumSlots.has(name)) sumSlots.set(name, paramCount + localTypes.push(kind) - 1);
+        return sumSlots.get(name);
+      },
       frame_list: node => listIds.get(frameLists.get(nodes[node])) ?? -1,
       list_bind(scope, name, list) { scopes[scope].lists.set(name, list); return true; },
       list_lookup: (scope, name) => scopes[scope].lists.get(name),
@@ -273,6 +338,10 @@ function outputBridge(context) {
         const value = token(nodes[handle]);
         return value.kind === 'number' ? Number(value.value) : Number(value.value === 'true');
       },
+      wide_size: handle => wideSize(nodes[handle]),
+      checks_numbers: () => checksNumbers,
+      checked_parts: handle => checkedParts.has(nodes[handle]),
+      safe_step: handle => safeSteps.has(nodes[handle]),
       literal_float: handle => Number(token(nodes[handle]).value),
       emitter_error(message) { throw new Error(message); }
     }

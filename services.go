@@ -431,8 +431,8 @@ func (pool *requestWorkers) guardedRequest(ctx context.Context, binding wasmImpo
 }
 
 func (call *serverCall) finish(ctx context.Context, number uint64) serviceResult {
-	<-call.pool.cpu
-	defer func() { call.pool.cpu <- struct{}{} }()
+	call.pool.pause(ctx)
+	defer call.pool.resume(ctx)
 	select {
 	case result := <-call.tickets[number]:
 		return result

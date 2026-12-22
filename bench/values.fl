@@ -17,7 +17,7 @@ server fn records(rounds: Int) -> Int {
   var i = 0
   while i < rounds {
     match move(Point(i, 2)) {
-      move(point) { total = total + point.x - point.y }
+      move(point) { total = point.x - point.y - total }
       stop(value) { total = 0 }
     }
     i = i + 1

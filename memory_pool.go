@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
+	"os"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -20,7 +24,7 @@ const (
 	slabPages         = 64
 	systemPage        = 16 << 10
 	pooledMemoryLimit = 4 << 20
-	// What all calls together may use beyond their first page and first 32 KB of text.
+	// What all calls together may use beyond their first page and first 32 KB of text. FLINT_MEMORY changes it.
 	serverMemoryLimit = 2 << 30
 )
 
@@ -29,6 +33,7 @@ type memoryPool struct {
 	lock    sync.Mutex
 	pages   []memoryPage
 	held    atomic.Int64
+	limit   int64
 }
 
 // memoryPage keeps its slab in use. The pool keeps every page it has made, so a burst of calls leaves up
@@ -64,18 +69,47 @@ func (pool *memoryPool) page() memoryPage {
 
 // charge counts memory against the server's limit, or returns false when that would pass it.
 func (pool *memoryPool) charge(size int64) bool {
-	if pool.held.Add(size) > serverMemoryLimit {
+	if pool.held.Add(size) > pool.most() {
 		pool.held.Add(-size)
 		return false
 	}
 	return true
 }
 
-func (pool *memoryPool) full() bool { return pool.held.Load() >= serverMemoryLimit/8*7 }
+func (pool *memoryPool) full() bool { return pool.held.Load() >= pool.most()/8*7 }
+
+func (pool *memoryPool) most() int64 {
+	if pool.limit == 0 {
+		return serverMemoryLimit
+	}
+	return pool.limit
+}
+
+// memoryLimit reads FLINT_MEMORY, a number of megabytes. Without it, a container with a memory limit
+// gives calls half of that, because the rest of the server needs room too.
+func memoryLimit(setting string) (int64, error) {
+	if setting != "" {
+		megabytes, err := strconv.ParseInt(setting, 10, 64)
+		if err != nil || megabytes < 64 || megabytes > 1<<20 {
+			return 0, errors.New("FLINT_MEMORY must be a number of megabytes from 64 through 1048576")
+		}
+		return megabytes << 20, nil
+	}
+	text, _ := os.ReadFile("/sys/fs/cgroup/memory.max")
+	return containerLimit(string(text)), nil
+}
+
+func containerLimit(text string) int64 {
+	allowed, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	if err != nil || allowed <= 0 {
+		return serverMemoryLimit
+	}
+	return min(serverMemoryLimit, max(64<<20, allowed/2))
+}
 
 // forCall makes the memory for one call. Only the call itself may give it back, with release.
-func (pool *memoryPool) forCall() (*pooledMemory, experimental.MemoryAllocator) {
-	memory := &pooledMemory{pool: pool}
+func (pool *memoryPool) forCall(guest *visitor) (*pooledMemory, experimental.MemoryAllocator) {
+	memory := &pooledMemory{pool: pool, visitor: guest}
 	return memory, experimental.MemoryAllocatorFunc(func(capacity, _ uint64) experimental.LinearMemory {
 		if memory.buffer == nil && !memory.take(capacity) {
 			panic("the memory for a Flint call was not taken before it started")
@@ -97,7 +131,8 @@ func (memory *pooledMemory) take(capacity uint64) bool {
 }
 
 type pooledMemory struct {
-	pool *memoryPool
+	pool    *memoryPool
+	visitor *visitor
 	// first is the page the call started in. It stays here after the call outgrows it.
 	first    memoryPage
 	buffer   []byte
@@ -129,7 +164,13 @@ func (memory *pooledMemory) Reallocate(size uint64) []byte {
 	if reused {
 		taken = int64(cap(*held))
 	}
-	if !memory.pool.charge(taken - memory.charged) {
+	more := taken - memory.charged
+	allowed := memory.visitor.charge(more, memory.pool.most())
+	if allowed && !memory.pool.charge(more) {
+		memory.visitor.give(more)
+		allowed = false
+	}
+	if !allowed {
 		if held != nil {
 			memory.pool.buffers.Put(held)
 		}
@@ -156,6 +197,7 @@ func (memory *pooledMemory) Free() {
 		return
 	}
 	memory.pool.held.Add(-memory.charged)
+	memory.visitor.give(memory.charged)
 	if !memory.released.Load() {
 		return
 	}

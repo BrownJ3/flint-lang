@@ -4,16 +4,16 @@
 
 ## Results, 2026-12-22
 
-The middle of three passes on an Apple M2 Pro, plugged in, after strings moved into memory, loops began reusing space, and records that never leave a function stopped being made. Each server had 6 cores and the client had 4. Higher is better.
+The middle of three passes on an Apple M2 Pro, plugged in, after strings moved into memory, loops began reusing space, records that never leave a function stopped being made, and lists began holding small records side by side. Each server had 6 cores and the client had 4. Higher is better.
 
 | Calls a second | Flint before | Flint now | Elixir | Go | Node, 6 processes | Node, 1 process |
 | --- | --- | --- | --- | --- | --- | --- |
 | Quick call, 100 clients | 144,000 | 143,000 | 142,000 | 153,000 | 167,000 | 64,600 |
 | Join and compare 10,000 strings, 12 clients | | 20,300 | 13,700 | 17,600 | 49,900 | 11,000 |
-| Read a 1,000-item list 100 times, 12 clients | 20,300 | 25,600 | 9,400 | 50,500 | 23,700 | 4,800 |
+| Read a 1,000-item list 100 times, 12 clients | 20,300 | 30,900 | 9,500 | 50,700 | 21,500 | 4,900 |
 | Make 100,000 records, 12 clients | 8,760 | 47,600 | 14,200 | 58,900 | 58,900 | 12,500 |
 
-Quick calls and the waiting test were measured before the last of those changes, which doesn't affect them.
+Whole numbers are now checked for overflow, which none of these numbers include. It makes the record and list tests about 25% slower and leaves quick calls the same. Go and Node don't check. Only the list row was measured after the last of the changes above. Making records was measured again and came out the same.
 
 With 10,000 calls waiting 1 s, all of them answer 10,000 calls a second, in one pass each. Memory then was 1,007 MB for Flint, 549 MB for Elixir, 377 MB for Go, and 1,016 MB for Node with 6 processes.
 

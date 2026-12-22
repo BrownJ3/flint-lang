@@ -107,7 +107,7 @@ This needs care, because a task holds data from many people at once.
 
 - **Browsers can't reach a task.** They call `server fn`, as now, and that code decides which task to use and what to return. Watching works the same way, through a `live server fn`.
 - **Flint has no login yet.** Anyone who can reach the server can ask for any room name. Until login exists, tasks are safe only for data that every visitor may see. The guide will say this next to the first example.
-- **Other websites.** A page on another site must not be able to open a live connection to a local app. The live route will check the `Origin` and `Host` headers from the start. The existing call routes don't check these today when `FLINT_HOST` is set, and should be fixed in the same step.
+- **Other websites.** A page on another site must not be able to open a live connection to a local app. The live route will check the `Origin` and `Host` headers from the start. The call routes already do.
 - **Permission is checked when watching starts, and again before each update,** because the `live server fn` runs for both. Someone who loses access stops getting updates.
 
 The last rule means two people watching one room may need separate results. Flint runs the function once for each different set of arguments, not once for each page. When login arrives, the person becomes part of those arguments.

@@ -55,7 +55,7 @@ func records(rounds int32) int32 {
 	var total int32
 	for i := range rounds {
 		if c := (choice{move: true, point: point{i, 2}}); c.move {
-			total += c.point.X - c.point.Y
+			total = c.point.X - c.point.Y - total
 		} else {
 			total = 0
 		}

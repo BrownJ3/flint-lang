@@ -443,7 +443,7 @@ server fn many(rounds: Int) -> Int {
 func TestReusedBuffersAreCounted(t *testing.T) {
 	pool := &memoryPool{}
 	for round := range 50 {
-		memory, allocator := pool.forCall()
+		memory, allocator := pool.forCall(nil)
 		allocator.Allocate(wasmPage, 1<<26)
 		memory.Reallocate(wasmPage)
 		memory.Reallocate(2 * wasmPage)

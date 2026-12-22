@@ -61,6 +61,9 @@ extern fn builtin_info(index: Int) -> Builtin
 extern fn builtin_offset(index: Int, param: Int) -> Int
 extern fn heap_start() -> Int
 extern fn heap_pages() -> Int
+extern fn row_size(kind: String) -> Int
+extern fn row_scratch() -> Int
+extern fn made_row(node: Int) -> Bool
 extern fn check_index() -> Int
 extern fn function_info(index: Int) -> FunctionInfo
 extern fn memory_size() -> Int
@@ -77,6 +80,7 @@ extern fn slot_lookup(scope: Int, name: String) -> Slot
 extern fn slot_bind(scope: Int, name: String, index: Int, list: Int) -> Bool
 extern fn allocate_slot(kind: String) -> Int
 extern fn maker_slots(index: Int) -> Int
+extern fn sum_slot(name: String, kind: String) -> Int
 extern fn turn_slot() -> Int
 extern fn has_turns() -> Bool
 extern fn slot_types() -> Array[String]
@@ -111,6 +115,10 @@ extern fn end_region(mark: Int) -> Bool
 extern fn note_call(index: Int) -> Bool
 extern fn note_assign(slot: Int, kind: String) -> Bool
 extern fn literal_int(node: Int) -> Int
+extern fn wide_size(node: Int) -> Int
+extern fn checks_numbers() -> Bool
+extern fn checked_parts(node: Int) -> Bool
+extern fn safe_step(node: Int) -> Bool
 extern fn literal_float(node: Int) -> Float
 extern fn emitter_error(message: String) -> Bool
 
@@ -152,7 +160,7 @@ fn section(out: Int, id: Int, payload: Int) -> Bool {
 }
 
 fn text(out: Int, name: String) -> Bool { sized(out, utf8(name)) }
-fn wasm_type(kind: String) -> Int { if kind == "Float" { 124 } else { 127 } }
+fn wasm_type(kind: String) -> Int { if kind == "Float" { 124 } else if kind == "!wide" { 126 } else { 127 } }
 fn block_type(kind: String, wants_value: Bool) -> Int { if wants_value and kind != "!return" { wasm_type(kind) } else { 64 } }
 
 fn indexed(out: Int, opcode: Int, index: Int) -> Bool {
@@ -382,7 +390,10 @@ fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
 
 // A list in memory is its length and the address of its items. The items start with how many are used
 // and how many fit, so lists built by appending can share them.
-fn item_size(kind: String) -> Int { if kind == "Float" { 8 } else { 4 } }
+fn item_size(kind: String) -> Int {
+  let row = row_size(kind)
+  if row > 0 { row } else if kind == "Float" { 8 } else { 4 }
+}
 
 // Turn the items and a position on the stack into the place 8 bytes before that item.
 fn item_address(out: Int, kind: String) -> Bool {
@@ -393,7 +404,9 @@ fn item_address(out: Int, kind: String) -> Bool {
 
 fn load_item(out: Int, kind: String) -> Bool {
   item_address(out, kind)
-  at_offset(out, if kind == "Float" { 43 } else { 40 }, kind, 8)
+  // A small record is in the list itself, so its place is its address.
+  if row_size(kind) > 0 { add_const(out, 8) }
+  else { at_offset(out, if kind == "Float" { 43 } else { 40 }, kind, 8) }
 }
 
 fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
@@ -411,13 +424,21 @@ fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
   put(out, size)
   let direct = counter.index < 0
   if direct {
-    // The loop stays inside the list, so it can read the items without checking each position.
+    // The loop stays inside the list, so it steps from one item's address to the next, up to the end.
     get(out, items)
     at_offset(out, 40, "Int", 4)
-    put(out, items)
+    add_const(out, 8)
+    put(out, cursor)
+    get(out, cursor)
+    get(out, size)
+    int_const(out, item_size(array_item(kind)))
+    byte(out, 108)
+    byte(out, 106)
+    put(out, size)
+  } else {
+    int_const(out, 0)
+    put(out, cursor)
   }
-  int_const(out, 0)
-  put(out, cursor)
   let mark = begin_turns()
   let turn = buffer()
   begin_loop(turn)
@@ -425,15 +446,23 @@ fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
   get(turn, size)
   byte(turn, 78)
   leave_loop(turn)
-  get(turn, items)
-  get(turn, cursor)
-  if direct { load_item(turn, array_item(kind)) }
-  else { read_value(turn, array_access("array_at", kind)) }
+  if direct {
+    get(turn, cursor)
+    if row_size(array_item(kind)) == 0 { at_offset(turn, if array_item(kind) == "Float" { 43 } else { 40 }, array_item(kind), 0) }
+  } else {
+    get(turn, items)
+    get(turn, cursor)
+    read_value(turn, array_access("array_at", kind))
+  }
   put(turn, element)
   let inside = scope_child(scope)
   slot_bind(inside, node_name(child(node, "item")), element, -1)
   emit_block(turn, group(node, "body"), inside, false)
-  increment_slot(turn, cursor)
+  if direct {
+    get(turn, cursor)
+    add_const(turn, item_size(array_item(kind)))
+    put(turn, cursor)
+  } else { increment_slot(turn, cursor) }
   finish_loop(out, turn, mark)
 }
 
@@ -443,7 +472,7 @@ fn emit_array(out: Int, node: Int, scope: Int) -> Bool {
   int_const(out, 0)
   var index = 0
   while index < count(items) {
-    emit_node(out, item(items, index), scope, true)
+    emit_item(out, item(items, index), scope)
     read_value(out, array_access("array_append", node_type(node)))
     index = index + 1
   }
@@ -536,10 +565,91 @@ fn binary_opcode(op: String, decimal: Bool) -> Int {
   else { if decimal { 163 } else { 109 } }
 }
 
+// Stop the call when the condition on the stack says a whole number no longer fits.
+fn emit_overflow(out: Int) -> Bool {
+  begin_if(out, "", false)
+  if in_memory() {
+    int_const(out, 3)
+    write_global(out, 1)
+  }
+  byte(out, 0)
+  byte(out, 11)
+}
+
+// Add or take away a number written in the code, as most loops do. The result fits when it moved the
+// right way.
+fn emit_step(out: Int, op: String, amount: Int) -> Bool {
+  let before = sum_slot("before", "Int")
+  let after = sum_slot("result", "Int")
+  put(out, before)
+  get(out, before)
+  int_const(out, amount)
+  byte(out, binary_opcode(op, false))
+  put(out, after)
+  get(out, after)
+  get(out, before)
+  byte(out, if op == "+" { 72 } else { 74 })
+  emit_overflow(out)
+  get(out, after)
+}
+
+// Work out a whole number in 64 bits. wide_size says which parts can't leave them, so one check at the
+// end covers a whole sum.
+fn emit_wide(out: Int, node: Int, scope: Int) -> Bool {
+  if wide_size(node) > 31 {
+    let op = node_name(node)
+    if checked_parts(node) {
+      emit_node(out, child(node, "left"), scope, true)
+      byte(out, 172)
+      emit_node(out, child(node, "right"), scope, true)
+      byte(out, 172)
+    } else {
+      emit_wide(out, child(node, "left"), scope)
+      emit_wide(out, child(node, "right"), scope)
+    }
+    byte(out, if op == "+" { 124 } else if op == "-" { 125 } else { 126 })
+  } else if node_kind(node) == "literal" {
+    byte(out, 66)
+    signed(out, literal_int(node))
+  } else {
+    emit_node(out, node, scope, true)
+    byte(out, 172)
+  }
+}
+
+// Turn the 64-bit number on the stack into an Int.
+fn emit_narrow(out: Int) -> Bool {
+  let whole = sum_slot("whole", "!wide")
+  let result = sum_slot("result", "Int")
+  put(out, whole)
+  get(out, whole)
+  byte(out, 167)
+  put(out, result)
+  get(out, result)
+  byte(out, 172)
+  get(out, whole)
+  byte(out, 82)
+  emit_overflow(out)
+  get(out, result)
+}
+
 fn emit_binary(out: Int, node: Int, scope: Int) -> Bool {
   let left = child(node, "left")
   let right = child(node, "right")
   let op = node_name(node)
+  if node_type(node) == "Int" and (op == "+" or op == "-" or op == "*") {
+    if safe_step(node) or checks_numbers() == false {
+      emit_node(out, left, scope, true)
+      emit_node(out, right, scope, true)
+      return byte(out, binary_opcode(op, false))
+    }
+    if op != "*" and wide_size(left) == 31 and node_kind(right) == "literal" {
+      emit_node(out, left, scope, true)
+      return emit_step(out, op, literal_int(right))
+    }
+    emit_wide(out, node, scope)
+    return emit_narrow(out)
+  }
   emit_node(out, left, scope, true)
   if op == "and" {
     begin_if(out, "Bool", true)
@@ -615,13 +725,18 @@ fn emit_call(out: Int, node: Int, scope: Int) -> Bool {
   let first = if count(args) > 0 { node_type(item(args, 0)) } else { "" }
   if node_name(node) == "value_or" and optional_type(first) { return emit_value_or(out, args, scope) }
   if node_name(node) == "array_get" and optional_type(node_type(node)) { return emit_array_get(out, node, args, scope) }
+  if node_name(node) == "array_append" and array_item(first) != "" {
+    emit_node(out, item(args, 0), scope, true)
+    emit_item(out, item(args, 1), scope)
+    return read_value(out, array_access("array_append", first))
+  }
   var index = 0
   while index < count(args) {
     emit_node(out, item(args, index), scope, true)
     index = index + 1
   }
   let name = node_name(node)
-  if array_item(first) != "" and (name == "array_count" or name == "array_at" or name == "array_append") {
+  if array_item(first) != "" and (name == "array_count" or name == "array_at") {
     read_value(out, array_access(name, first))
   } else if name == "some" and optional_type(node_type(node)) {
     read_value(out, optional_access(name, node_type(node)))
@@ -630,6 +745,30 @@ fn emit_call(out: Int, node: Int, scope: Int) -> Bool {
     let plan = builtin_info(target)
     if plan.work == "new" { make(out, target) } else { call(out, target) }
   }
+}
+
+// Work out an item about to be added to a list. The list copies a small record in, so one made right here
+// needs no space of its own: it waits in the same fixed place each time, and nothing runs in between.
+fn emit_item(out: Int, node: Int, scope: Int) -> Bool {
+  if made_row(node) == false { return emit_node(out, node, scope, true) }
+  let args = group(node, "args")
+  var index = 0
+  while index < count(args) {
+    emit_node(out, item(args, index), scope, true)
+    index = index + 1
+  }
+  let target = function_index(node_name(node))
+  let info = function_info(target)
+  let params = info.params
+  let first = maker_slots(target)
+  while index > 0 {
+    index = index - 1
+    put(out, first + index)
+    int_const(out, row_scratch())
+    get(out, first + index)
+    store_kind(out, array_at(params, index), builtin_offset(target, index))
+  }
+  int_const(out, row_scratch())
 }
 
 // Make a record, choice, or box from the values on the stack, right here. Programs make these often, and
@@ -816,10 +955,16 @@ fn emit_negate(out: Int, node: Int, scope: Int) -> Bool {
   } else if node_type(value) == "Float" {
     emit_node(out, value, scope, true)
     byte(out, 154)
-  } else {
+  } else if checks_numbers() == false {
     int_const(out, 0)
     emit_node(out, value, scope, true)
     byte(out, 107)
+  } else {
+    byte(out, 66)
+    byte(out, 0)
+    emit_wide(out, value, scope)
+    byte(out, 125)
+    emit_narrow(out)
   }
 }
 
@@ -1112,8 +1257,20 @@ fn append_body(kind: String) -> Int {
   get(body, items)
   get(body, size)
   item_address(body, kind)
-  get(body, value)
-  store_kind(body, kind, 8)
+  if row_size(kind) > 0 {
+    put(body, larger)
+    var part = 0
+    while part < row_size(kind) {
+      get(body, larger)
+      get(body, value)
+      at_offset(body, 41, "Float", part)
+      at_offset(body, 55, "Float", part + 8)
+      part = part + 8
+    }
+  } else {
+    get(body, value)
+    store_kind(body, kind, 8)
+  }
   increment_slot(body, size)
   get(body, items)
   get(body, size)
