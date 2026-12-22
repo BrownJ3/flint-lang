@@ -8,8 +8,8 @@ const FlintHosted = (() => {
     }
   }
 
-  function load(source, compiler, bindings = {}, { target = 'server', transport } = {}) {
-    return instantiate(compiler.compileGame(source, { host: true, target }), bindings, transport);
+  function load(source, compiler, bindings = {}, { target = 'server', transport, memory = false } = {}) {
+    return instantiate(compiler.compileGame(source, { host: true, target, memory }), bindings, transport);
   }
 
   function instantiate(program, bindings, transport) {
@@ -34,6 +34,53 @@ const FlintHosted = (() => {
       // Handles are scoped to this call. Intern strings so WASM equality compares values.
       const handles = [];
       const strings = new Map();
+      let instance;
+      let view;
+      // Growing memory replaces its buffer, so look it up again for each access.
+      function memory() {
+        const { buffer } = instance.exports['flint:memory'];
+        if (view?.buffer !== buffer) view = new DataView(buffer);
+        return view;
+      }
+      // Inside a call, a record, choice, or list in memory is just its address. These two run only when a
+      // value enters or leaves the call.
+      function place(type, value) {
+        if (!program.layouts) return store(type, value);
+        const element = program.arrays.get(type);
+        if (element) {
+          if (!value.length) return 0;
+          const stored = value.items.map(item => place(element, item));
+          const size = element === 'Float' ? 8 : 4;
+          const address = instance.exports['flint:allocate'](16 + Math.ceil(stored.length * size / 8) * 8);
+          const data = memory();
+          [stored.length, address + 8, stored.length, stored.length].forEach((part, index) => data.setInt32(address + 4 * index, part, true));
+          stored.forEach((item, index) => {
+            if (size === 8) data.setFloat64(address + 16 + 8 * index, item, true);
+            else data.setInt32(address + 16 + 4 * index, item, true);
+          });
+          return address;
+        }
+        const layout = program.layouts.get(type);
+        if (!layout) return store(type, value);
+        const fields = layout.choice ? layout.fields.filter(field => field.name === value.case) : layout.fields;
+        const stored = fields.map(field => place(field.type, layout.choice ? value.value : value[field.name]));
+        const address = instance.exports['flint:allocate'](layout.size);
+        const data = memory();
+        if (layout.choice) data.setInt32(address, layout.fields.indexOf(fields[0]), true);
+        fields.forEach((field, index) => {
+          if (field.type === 'Float') data.setFloat64(address + field.offset, stored[index], true);
+          else data.setInt32(address + field.offset, stored[index], true);
+        });
+        return address;
+      }
+      const readAt = (type, address) => reveal(type, decode(type, type === 'Float'
+        ? memory().getFloat64(address, true) : memory().getInt32(address, true)));
+      function readValue(layout, address) {
+        const read = field => readAt(field.type, address + field.offset);
+        if (!layout.choice) return Object.freeze(Object.fromEntries(layout.fields.map(field => [field.name, read(field)])));
+        const field = layout.fields[memory().getInt32(address, true)];
+        return Object.freeze({ case: field.name, value: read(field) });
+      }
       function put(type, value) {
         if (type === 'String' && strings.has(value)) return strings.get(value);
         const handle = handles.push({ type, value });
@@ -43,40 +90,81 @@ const FlintHosted = (() => {
       function decode(type, value) {
         if (type === 'Int' || type === 'Float') return value;
         if (type === 'Bool') return value !== 0;
+        if (program.layouts && type !== 'String') return value;
+        if (value === 0 && program.arrays.has(type)) return { items: [], length: 0 };
         const entry = handles[value - 1];
         if (!entry || entry.type !== type) throw new Error('Invalid Flint handle for ' + type + '.');
         return entry.value;
       }
-      function encode(type, value, path) {
+      // Values already inside a call are checked and never change, so they are stored without another check.
+      function store(type, value) {
+        if (type === 'Int' || type === 'Float') return value;
+        if (type === 'Bool') return Number(value);
+        return put(type, value);
+      }
+      // Inside a call a list is { items, length }. Lists built by appending share items, and each sees
+      // only its own length. Only a list that reaches the end of items may grow it in place.
+      function appendItem(type, list, item) {
+        const items = list.items.length === list.length ? list.items : list.items.slice(0, list.length);
+        items.push(item);
+        return put(type, { items, length: items.length });
+      }
+      // Copy a value out of the call as plain frozen data.
+      function reveal(type, value) {
+        const element = program.arrays.get(type);
+        if (element && program.layouts) {
+          const size = element === 'Float' ? 8 : 4;
+          const start = value && memory().getInt32(value + 4, true) + 8;
+          return Object.freeze(Array.from({ length: value && memory().getInt32(value, true) },
+            (_, index) => readAt(element, start + size * index)));
+        }
+        if (element) return Object.freeze(value.items.slice(0, value.length).map(item => reveal(element, item)));
+        const layout = program.layouts?.get(type);
+        if (layout) return readValue(layout, value);
+        const choice = program.choiceTypes.get(type);
+        if (choice) return Object.freeze({ case: value.case, value: reveal(choice.get(value.case).type, value.value) });
+        const fields = program.recordTypes.get(type);
+        if (!fields) return value;
+        return Object.freeze(Object.fromEntries(fields.map(field => {
+          const key = field.token.value;
+          return [key, reveal(field.type, value[key])];
+        })));
+      }
+      // Check a value from outside the call and return it in the form used inside.
+      function check(type, value, path) {
         if (type === 'Int' && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return value;
         if (type === 'Float' && typeof value === 'number' && Number.isFinite(value)) return value;
-        if (type === 'Bool' && typeof value === 'boolean') return Number(value);
-        if (type === 'String' && typeof value === 'string') return put(type, value);
+        if (type === 'Bool' && typeof value === 'boolean') return value;
+        if (type === 'String' && typeof value === 'string') return value;
         const element = program.arrays.get(type);
         if (element && Array.isArray(value)) {
-          const entries = Array.from(value, (entry, i) => decode(element, encode(element, entry, path + '[' + i + ']')));
-          return put(type, Object.freeze(entries));
+          const items = Array.from(value, (entry, i) => check(element, entry, path + '[' + i + ']'));
+          return { items, length: items.length };
         }
         const choice = program.choiceTypes.get(type);
         if (choice && value && typeof value === 'object' && !Array.isArray(value) &&
             Object.keys(value).length === 2 && Object.hasOwn(value, 'case') && Object.hasOwn(value, 'value')) {
           const variant = choice.get(value.case);
           if (!variant) throw new TypeErrorAtBoundary(path + '.case', 'a case of ' + type);
-          const payload = decode(variant.type, encode(variant.type, value.value, path + '.value'));
-          return put(type, Object.freeze({ case: value.case, value: payload }));
+          return Object.freeze({ case: value.case, value: check(variant.type, value.value, path + '.value') });
         }
         const fields = program.recordTypes.get(type);
         if (fields && value && typeof value === 'object' && !Array.isArray(value) &&
             Object.keys(value).length === fields.length) {
-          const record = Object.fromEntries(fields.map(field => {
+          return Object.freeze(Object.fromEntries(fields.map(field => {
             const key = field.token.value;
             if (!Object.hasOwn(value, key)) throw new TypeErrorAtBoundary(path + '.' + key, field.type);
-            const checked = encode(field.type, value[key], path + '.' + key);
-            return [key, decode(field.type, checked)];
-          }));
-          return put(type, Object.freeze(record));
+            return [key, check(field.type, value[key], path + '.' + key)];
+          })));
         }
         throw new TypeErrorAtBoundary(path, type);
+      }
+      const encode = (type, value, path) => place(type, check(type, value, path));
+      // Code in the module leaves its reason in a global before it stops the call.
+      function explain(error) {
+        const failure = instance.exports['flint:failure']?.value;
+        if (failure === 1) return new RangeError('This call needs more memory than the 64 MB limit.');
+        return failure === 2 ? new RangeError('Flint array index is out of bounds.') : error;
       }
 
       const imports = { flint: Object.create(null), host: Object.create(null), remote: Object.create(null) };
@@ -87,24 +175,27 @@ const FlintHosted = (() => {
       for (const entry of program.imports) {
         if (entry.kind === 'remote') {
           imports.remote[entry.name] = asynchronous ? new WebAssembly.Suspending(async (...values) => {
-            const args = entry.params.map((param, index) => decode(param.type, values[index]));
+            const args = entry.params.map((param, index) => reveal(param.type, decode(param.type, values[index])));
             const result = await transport(entry.name, args);
             return encode(entry.result, result, entry.name + ' response');
           }) : () => { throw new Error('A server call needs asynchronous invocation.'); };
           continue;
         }
         imports[entry.module][entry.name] = (...values) => {
+          // Only the Go server stops calls that run too long.
+          if (entry.kind === 'check') return 0x7fffffff;
           if (entry.kind === 'literal') return put('String', literals[values[0]]);
           const args = entry.params.map((param, index) => decode(param.type, values[index]));
           switch (entry.kind) {
             case 'int_text': return put('String', String(args[0]));
             case 'concat': return put('String', args[0] + args[1]);
-            case 'array_count': return args[0].length;
-            case 'array_at':
-              if (args[1] < 0 || args[1] >= args[0].length) throw new RangeError('Flint array index is out of bounds.');
-              return encode(entry.result, args[0][args[1]], 'Array entry');
             case 'trim': return put('String', args[0].trim());
             case 'length': return Array.from(args[0]).length;
+            case 'array_count': return args[0].length;
+            case 'array_append': return appendItem(entry.result, args[0], args[1]);
+            case 'array_at':
+              if (args[1] < 0 || args[1] >= args[0].length) throw new RangeError('Flint array index is out of bounds.');
+              return store(entry.result, args[0].items[args[1]]);
             case 'new':
               return put(entry.result, Object.freeze(Object.fromEntries(
                 entry.params.map((param, index) => [param.token.value, args[index]])
@@ -114,26 +205,33 @@ const FlintHosted = (() => {
             case 'choice_tag': return entry.cases.indexOf(args[0].case);
             case 'choice_payload':
               if (args[0].case !== entry.caseName) throw new Error('Unexpected choice case.');
-              return encode(entry.result, args[0].value, entry.caseName);
-            case 'get': return encode(entry.result, args[0][entry.field], entry.field);
+              return store(entry.result, args[0].value);
+            case 'get': return store(entry.result, args[0][entry.field]);
             case 'external':
-              return encode(entry.result, bindings[entry.name](...args), entry.name + ' result');
+              return encode(entry.result, bindings[entry.name](...args.map((value, index) => reveal(entry.params[index].type, value))), entry.name + ' result');
             default: throw new Error('Unknown Flint import.');
           }
         };
       }
-      let inputs;
+      let checked;
       try {
-        inputs = signature.params.map((param, index) => encode(param.type, args[index], param.token.value));
+        checked = signature.params.map((param, index) => check(param.type, args[index], param.token.value));
       } catch (error) {
         if (error instanceof TypeErrorAtBoundary) error.input = true;
         throw error;
       }
-      const instance = new WebAssembly.Instance(module, imports);
+      instance = new WebAssembly.Instance(module, imports);
       const call = instance.exports[name];
-      if (asynchronous && remoteCalls) return WebAssembly.promising(call)(...inputs)
-        .then(value => decode(signature.result, value));
-      return decode(signature.result, call(...inputs));
+      const finish = value => reveal(signature.result, decode(signature.result, value));
+      try {
+        const inputs = checked.map((value, index) => place(signature.params[index].type, value));
+        if (asynchronous && remoteCalls) {
+          return WebAssembly.promising(call)(...inputs).then(finish).catch(error => { throw explain(error); });
+        }
+        return finish(call(...inputs));
+      } catch (error) {
+        throw explain(error);
+      }
     }
     return {
       run: (name, ...args) => invoke(name, args, false),

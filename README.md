@@ -34,11 +34,12 @@ Save the fix and the page reloads with your saved records intact. [Try it yourse
 - **Server calls without plumbing.** Call a `server fn` from the browser. Flint checks the types on both sides and keeps the function body on the server.
 - **Typed outcomes.** A `match` must cover every outcome, and `?` returns a typed error early.
 - **Storage built in.** Save records to JSON files, or use SQLite for bound query parameters and edit-conflict detection.
+- **Calls to other services.** `http_get` returns a typed result you must handle, with time and size limits built in. A `together` block runs several at once.
 - **Ready for coding agents.** Every new app includes an `AGENTS.md` language reference, and `flint check --json` reports errors by line and column.
 
 ## Quickstart
 
-You need macOS, [Go 1.26 or newer](https://go.dev/dl/), Chrome, and the macOS command line tools (`xcode-select --install`).
+You need [Go 1.26 or newer](https://go.dev/dl/) and Chrome, on macOS or Linux. Windows builds too, but [hasn't been tested yet](docs/runtime.md#windows).
 
 ```sh
 git clone https://github.com/BrownJ3/flint-lang.git
@@ -65,32 +66,29 @@ If port 8787 is busy, run `FLINT_PORT=8790 ./flint dev feedback` and open [local
 
 Run `./flint check my-app` to check it without starting the preview, and `./flint run my-app` to serve a fixed build.
 
+### Put it in one file
+
+```sh
+./flint build my-app -o my-server
+./my-server
+```
+
+The file holds the whole app and needs nothing else installed. [Build for another system](docs/runtime.md#build-one-file) with `--target linux/amd64`.
+
 ## Examples
 
 | App | What it shows | Run it |
 | --- | --- | --- |
 | [Hello](examples/hello) | A page calling a typed server function | `./flint dev examples/hello` |
 | [Feedback](feedback) | Typed forms, shared validation, live reload | `./flint dev feedback` |
+| [Compare Packages](examples/packages) | Two calls to npm at the same time | `./flint dev examples/packages` |
 | [Issue Tracker](issues) | SQLite, search, filtering, edit conflicts | `./flint dev issues` |
 
 ## Project status
 
-Flint is an early prototype. It serves apps on localhost and has been tested on Apple silicon with Chrome. It has no login or session support, so don't put an app on the public internet yet.
+Flint is an early prototype. The server has been tested on macOS and Linux, and the pages in Chrome. It has no login or session support, so don't put an app on the public internet yet.
 
 The compiler's lexer, parser, type checker, and WebAssembly backend are written in Flint. A JavaScript compiler bootstraps them.
-
-<details>
-<summary><b>Try the compiler on Linux or Windows</b></summary>
-
-<br>
-
-The server only builds on macOS for now. With Node.js 24 you can still run the compiler and its WebAssembly tests:
-
-```sh
-node --test compiler.test.js tests/*.test.js
-```
-
-</details>
 
 There is also [syntax highlighting for VS Code](editors/vscode/README.md).
 

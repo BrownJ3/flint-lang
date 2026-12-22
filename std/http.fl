@@ -1,0 +1,21 @@
+type HttpHeader {
+  name: String
+  value: String
+}
+
+type HttpReply {
+  code: Int
+  body: String
+}
+
+// Any answer from the service is received, whatever its code. no_reply says why there was none.
+choice HttpResult {
+  received: HttpReply
+  no_reply: String
+}
+
+server extern fn http_get(url: String) -> HttpResult
+server extern fn http_post(url: String, body: String) -> HttpResult
+server extern fn http_send(method: String, url: String, headers: Array[HttpHeader], body: String) -> HttpResult
+server extern fn url_encode(value: String) -> String
+server extern fn secret(name: String) -> String

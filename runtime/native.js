@@ -1,6 +1,6 @@
 'use strict';
 
-// JavaScriptCore embeds ECMAScript and WebAssembly without the browser's TextEncoder.
+// The Go engine has ECMAScript and WebAssembly without the browser's TextEncoder.
 class TextEncoder {
   encode(text) {
     const encoded = encodeURIComponent(text);
@@ -37,18 +37,66 @@ function withSourceLocation(work, server, browser = null, serverLines = null) {
   }
 }
 
-function prepareNative(server, browser, library, compilerSources) {
+function prepareNative(server, browser, library, compilerSources, stages, memory, serverMemory) {
   try {
-    return JSON.stringify(compileNative(server, browser, library, compilerSources));
+    return JSON.stringify(compileNative(server, browser, library, compilerSources, stages, memory, serverMemory));
   } catch (error) {
     if (!error.diagnostic) throw error;
     return JSON.stringify({ diagnostic: error.diagnostic });
   }
 }
 
-function compileNative(server, browser, library, compilerSources) {
-  const compiler = bootstrapCompiler(compilerSources, library, Flint, FlintHosted, bootstrapTypeChecker, bootstrapCodegen);
-  const serverProgram = withSourceLocation(() => compiler.compileGame(server, { host: true, target: 'server' }), server);
+// The later stages of the compiler are written in Flint, so the compiler first compiles itself. They only
+// change with Flint, so Flint ships them already built in runtime/stages.json.
+function buildStages(library, compilerSources) {
+  const stages = [];
+  const recorder = {
+    load(source, compiler, bindings) {
+      const program = compiler.compileGame(source, { host: true, target: 'server' });
+      const typed = ({ type, token }) => ({ type, token: token && { value: token.value } });
+      const cases = found => Object.fromEntries([...found].map(([name, { type }]) => [name, { type }]));
+      stages.push({
+        bytes: Array.from(program.bytes),
+        imports: program.imports.map(({ module, name, kind, params, result, field, caseName, cases }) =>
+          ({ module, name, kind, params: params.map(typed), result, field, caseName, cases })),
+        literals: program.literals,
+        signatures: Object.fromEntries([...program.signatures].filter(([, { body }]) => body)
+          .map(([name, { params, result }]) => [name, { params: params.map(typed), result, body: true }])),
+        arrays: Object.fromEntries(program.arrays),
+        recordTypes: Object.fromEntries([...program.recordTypes].map(([name, fields]) => [name, fields.map(typed)])),
+        choiceTypes: Object.fromEntries([...program.choiceTypes].map(([name, found]) => [name, cases(found)]))
+      });
+      return FlintHosted.instantiate(program, bindings);
+    }
+  };
+  const compiler = bootstrapCompiler(compilerSources, library, Flint, recorder, bootstrapTypeChecker, bootstrapCodegen);
+  return { compiler, stages };
+}
+
+// The compiler asks for its stages in the order they were built.
+function loadStages(stages, library, compilerSources) {
+  const map = value => new Map(Object.entries(value));
+  const remaining = stages.values();
+  const shipped = {
+    load(source, compiler, bindings) {
+      const stage = remaining.next().value;
+      return FlintHosted.instantiate({
+        ...stage,
+        bytes: Uint8Array.from(stage.bytes),
+        signatures: map(stage.signatures),
+        arrays: map(stage.arrays),
+        recordTypes: map(stage.recordTypes),
+        choiceTypes: new Map(Object.entries(stage.choiceTypes).map(([name, cases]) => [name, map(cases)]))
+      }, bindings);
+    }
+  };
+  return bootstrapCompiler(compilerSources, library, Flint, shipped, bootstrapTypeChecker, bootstrapCodegen);
+}
+
+// The server and the browser exchange JSON, so each can keep its values in memory without the other.
+function compileNative(server, browser, library, compilerSources, stages, memory, serverMemory = memory) {
+  const compiler = stages ? loadStages(stages, library, compilerSources) : buildStages(library, compilerSources).compiler;
+  const serverProgram = withSourceLocation(() => compiler.compileGame(server, { host: true, target: 'server', memory: serverMemory && { ...serverMemory, checks: true } }), server);
   const image = {
     bytes: Array.from(serverProgram.bytes),
     signatures: Object.fromEntries([...serverProgram.signatures]
@@ -57,14 +105,16 @@ function compileNative(server, browser, library, compilerSources) {
     arrays: Object.fromEntries(serverProgram.arrays),
     recordTypes: Object.fromEntries(serverProgram.recordTypes),
     choiceTypes: Object.fromEntries([...serverProgram.choiceTypes].map(([name, cases]) => [name, Object.fromEntries(cases)])),
-    imports: serverProgram.imports,
+    layouts: serverProgram.layouts && Object.fromEntries(serverProgram.layouts),
+    // A function a together block starts early also has start and finish imports, listed on their own.
+    imports: serverProgram.imports.map(({ start, finish, ...entry }) => entry),
     literals: serverProgram.literals
   };
   const browserTokens = withSourceLocation(() => compiler.tokenize(browser), server, browser, 0);
   const shared = withSourceLocation(() => compiler.browserInterface(server, browserTokens), server);
   const serverLines = shared.split(/\r\n?|\n/).length;
   const program = withSourceLocation(() => {
-    const compiled = compiler.compileGame(shared + '\n' + browser, { host: true, target: 'browser' });
+    const compiled = compiler.compileGame(shared + '\n' + browser, { host: true, target: 'browser', memory });
     const mount = compiled.signatures.get('mount');
     if (!mount?.body || mount.params.length || !mount.result) {
       const token = mount?.token?.line > serverLines ? mount.token : { line: serverLines + 1, column: 1 };
@@ -81,7 +131,7 @@ function sourceSections(source) {
   const sections = lines.map(() => []);
   const offsets = lines.map(() => 0);
   const keywords = new Set(['import', 'fn', 'def', 'extern', 'server', 'type', 'choice', 'match',
-    'if', 'else', 'end', 'while', 'return', 'let', 'var', 'and', 'or', 'game', 'do', 'each_frame']);
+    'if', 'else', 'end', 'while', 'for', 'return', 'let', 'var', 'and', 'or', 'game', 'do', 'each_frame']);
   function gap(line, end) {
     const text = lines[line].slice(offsets[line], end);
     const comment = text.search(/#|\/\//);

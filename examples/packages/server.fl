@@ -1,0 +1,58 @@
+import std.http
+import std.json[Downloads]
+
+type Downloads {
+  package: String
+  downloads: Int
+}
+
+type Pair {
+  first: String
+  second: String
+}
+
+type Comparison {
+  first: Downloads
+  second: Downloads
+}
+
+choice Outcome {
+  compared: Comparison
+  problem: String
+}
+
+choice Count {
+  counted: Downloads
+  uncounted: String
+}
+
+fn address(name: String) -> String {
+  "https://api.npmjs.org/downloads/point/last-week/" + url_encode(name)
+}
+
+fn count(name: String, result: HttpResult) -> Count {
+  match result {
+    received(reply) {
+      let found = downloads_from_json(reply.body)
+      if array_count(found) == 1 { counted(array_at(found, 0)) }
+      else if reply.code == 404 { uncounted("npm has no package called " + name + ".") }
+      else { uncounted("npm couldn't answer. Try again in a minute.") }
+    }
+    no_reply(reason) { uncounted("npm isn't answering. Try again in a minute.") }
+  }
+}
+
+server fn compare(input: Pair) -> Outcome {
+  let one = trim(input.first)
+  let two = trim(input.second)
+  if one == "" or two == "" { return problem("Enter two package names.") }
+
+  // Both requests run at the same time.
+  together {
+    let first = http_get(address(one))
+    let second = http_get(address(two))
+  }
+  let left = count(one, first)?
+  let right = count(two, second)?
+  compared(Comparison(left, right))
+}

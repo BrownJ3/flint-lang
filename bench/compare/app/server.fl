@@ -1,0 +1,80 @@
+type Point {
+  x: Int
+  y: Int
+}
+
+choice Step {
+  move: Point
+  stop: Bool
+}
+
+type Item {
+  id: Int
+  name: String
+  price: Float
+  tags: Array[String]
+}
+
+import std.time
+import std.http
+import std.json[Item]
+
+fn item_name(result: HttpResult) -> String {
+  match result {
+    received(reply) {
+      let items = item_from_json(reply.body)
+      if array_count(items) == 0 { "bad reply" } else {
+        let item = array_at(items, 0)
+        item.name
+      }
+    }
+    no_reply(reason) { reason }
+  }
+}
+
+server fn fetch(id: Int) -> String { item_name(http_get(secret("SERVICE") + "?id=" + int_text(id))) }
+
+server fn fetch_two(id: Int) -> String {
+  let address = secret("SERVICE") + "?id=" + int_text(id)
+  together {
+    let first = http_get(address)
+    let second = http_get(address)
+  }
+  item_name(first) + " " + item_name(second)
+}
+
+server fn request(point: Point) -> Step {
+  if point.x < 0 { return stop(true) }
+  move(Point(point.x + 1, point.y))
+}
+
+server fn wait(ms: Int) -> Bool { wait_ms(ms) }
+
+server fn records(rounds: Int) -> Int {
+  var total = 0
+  var i = 0
+  while i < rounds {
+    match move(Point(i, 2)) {
+      move(point) { total = total + point.x - point.y }
+      stop(value) { total = 0 }
+    }
+    i = i + 1
+  }
+  total
+}
+
+server fn walk(rounds: Int) -> Int {
+  var points: Array[Point] = []
+  var i = 0
+  while i < 1000 {
+    points = array_append(points, Point(i, 2))
+    i = i + 1
+  }
+  var total = 0
+  i = 0
+  while i < rounds {
+    for point in points { total = total + point.x * point.y }
+    i = i + 1
+  }
+  total
+}

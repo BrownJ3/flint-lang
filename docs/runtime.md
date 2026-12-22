@@ -2,11 +2,33 @@
 
 A Flint app has two entry files. `browser.fl` defines `mount()` and can import browser bindings. `server.fl` declares shared types and helpers and exposes endpoints with `server fn`. The browser receives types, endpoint signatures, and the helper functions that `browser.fl` calls or names as event handlers, directly or through another helper. It can call the endpoints as typed functions. Endpoint bodies, storage imports, comments, and other helpers stay on the server. The browser entry points `mount`, `mount_failed`, `submit_form`, `submit_failed`, and `collection_row` are always sent, so define them in `browser.fl`. During `flint dev`, the local preview can show the `server.fl` line that caused a build error. Anything in `browser.fl`, or in a helper it calls, is public, so keep secrets out of both.
 
-The standalone macOS runtime uses JavaScriptCore to bootstrap the compiler and wazero to execute server WebAssembly. Go provides HTTP and storage bindings. The browser adapter requires WebAssembly JavaScript Promise Integration for server calls. Chrome on Apple silicon is the verified environment.
+The runtime is one Go program with no C code. It runs the compiler with goja, a JavaScript engine written in Go, and server WebAssembly with wazero. Go provides HTTP and storage bindings. The browser adapter requires WebAssembly JavaScript Promise Integration for server calls. Pages have been tested in Chrome on a Mac.
 
-The launcher builds `bin/flint` if it is missing. To rebuild it after changing the runtime, run `go build -trimpath -o bin/flint .` with Go and the macOS command line tools. The executable can run from another compatible Mac with the two application source files.
+The launcher builds `bin/flint` if it is missing. To rebuild it after changing the runtime, run `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/flint .`. The file runs on any computer with the same system and processor.
 
-Use `FLINT_PORT` to override the default port of 8787 and `FLINT_DATA_DIR` to override the app's `data/` directory. The runtime binds to localhost.
+Use `FLINT_PORT` to override the default port of 8787 and `FLINT_DATA_DIR` to override the app's `data/` directory. Only this computer can connect unless you set `FLINT_HOST`, such as `FLINT_HOST=0.0.0.0` in a container. Flint has no login support yet, so anyone who can reach that address can use the app. `flint dev` refuses `FLINT_HOST`, because its error messages can show private server code.
+
+## Build one file
+
+`./flint build <app-directory>` makes a single program with the compiled app inside. Name it with `-o`, or it becomes `<app-directory>-app`. It replaces an earlier build with that name but no other file. The computer that runs it needs no Flint, Go, or sources. Start it with no arguments. It uses the same settings as `flint run` and keeps its data in `data/` in the folder you start it from.
+
+To build for another system, make Flint for that system once, then name it as the target:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/flint-linux-amd64 .
+./flint build my-app --target linux/amd64
+```
+
+On a Mac, a built app runs but fails strict signature checks, because the app is added after the program was signed. Sign and package it another way before giving it to other Mac users.
+
+## Windows
+
+Flint compiles for Windows, but nobody has run it there yet. The `flint` launcher is a shell script, so build and run the program directly:
+
+```sh
+go build -trimpath -o bin/flint.exe .
+bin/flint.exe dev feedback
+```
 
 ## Live reload
 
@@ -28,7 +50,15 @@ For existing code, add `let` to each first assignment and use `var` for any loca
 
 ## Concurrent requests
 
-Flint compiles the server app once. Each request runs in an isolated WebAssembly instance and holds an execution slot while computing. Server storage calls release the slot while waiting for I/O, then resume the same request. Flint code uses ordinary function calls. Browser calls also suspend while waiting for the server. Set `FLINT_WORKERS` to override the default of two to four execution slots. The runtime admits up to five requests per slot, including suspended requests. A full queue or a wait of more than 250 ms for an initial slot returns HTTP 503.
+Flint compiles the server app once. Each request runs in an isolated WebAssembly instance and holds an execution slot while computing. Storage calls and requests to other services release the slot while they wait, then resume the same request. At most 64 file operations from `std.storage` run at once, and the rest wait their turn. Flint code uses ordinary function calls. Browser calls also suspend while waiting for the server. Set `FLINT_WORKERS` to override the default of one execution slot per CPU core, from two to sixteen. The runtime admits up to 16,384 requests at once, including suspended requests. A batch counts as one request for each call it runs at once. A full server or a wait of more than 250 ms for an initial slot returns HTTP 503.
+
+Each request may use up to 64 MB of WebAssembly memory, plus 256 MB for text and nested calls. Every string counts as its length plus 100 bytes until the request ends. Building a long text by adding to its end shares one buffer, so `out = out + row` counts each row once or a few times. Adding to the front, or trimming the text inside the loop, keeps a full copy of every step, so a few thousand rows can reach the limit. Each step also takes longer as the text grows, so building more than about 2 MB this way can run past the deadline. A small waiting request costs the server about 100 KB in all, including its connection. All requests together may add up to 2 GB beyond their first 64 KB of memory and first 32 KB of text and nested calls. The limit doesn't count connections, request bodies, or the temporary copies made while reading and writing JSON. Near that limit the server returns 503 to new requests, and a running request that needs more fails with a server error.
+
+A request has five seconds. Compiled code can't be interrupted, so the compiler adds a countdown to every loop and function, and the server checks the deadline each time it runs out. The server also checks after about every megabyte of text it handles. Sending the reply has its own limit of 60 seconds, so a browser on a very slow connection can lose a reply of many megabytes partway.
+
+The server keeps records, choices, and lists in WebAssembly memory. `FLINT_VALUES=outside` returns to the older path, which admits only five requests per slot and doesn't check the deadline during recursion without loops. The server also collects garbage less often than Go's default, which costs up to about 64 MB. Set `GOGC` to choose that yourself.
+
+`POST /rpc/<name>` runs one server function. `POST /rpc` runs up to 16 independent calls, as many at once as there are execution slots, sent as `[["name", [arguments]], ...]`, and replies with a list of their results in the same order. A busy server turns the whole batch away before any call runs. After that, its calls wait for slots and share one five-second deadline. If a call fails or the deadline passes, the others are told to stop and the failure is the reply, but anything already saved stays saved. Each call takes up to 16 KB of arguments, and all the results together up to 64 MB. The browser doesn't send batches yet ([plan](plans/together.md)).
 
 SQLite uses write-ahead logging, separate read connections, and one writer. Reads can proceed while writes wait for the writer. A handler error ends that request. Requests have a five-second execution deadline after admission, and a canceled request waiting for the writer leaves the queue. A write that has already entered SQLite can still commit after cancellation. The runtime does not automatically replay requests.
 
@@ -59,5 +89,55 @@ On the server, `import std.sqlite[MyRecord]` opens an embedded SQLite database a
 - `new_id()` and `utc_now()` are available with the SQLite import.
 
 See [std/sqlite.fl](../std/sqlite.fl) and [the issue tracker’s server](../issues/server.fl).
+
+### Calling other services
+
+On the server, write `import std.http` to call another service:
+
+```flint
+import std.http
+import std.json[Forecast]
+
+type Forecast {
+  city: String
+  high: Float
+}
+
+choice ForecastResult {
+  ready: Forecast
+  unavailable: String
+}
+
+server fn forecast(city: String) -> ForecastResult {
+  match http_get("https://weather.example/today?city=" + url_encode(city)) {
+    received(reply) {
+      let found = forecast_from_json(reply.body)
+      if array_count(found) == 1 { ready(array_at(found, 0)) }
+      else { unavailable("The weather service sent something unexpected.") }
+    }
+    no_reply(reason) { unavailable("The weather service isn't answering.") }
+  }
+}
+```
+
+- `http_get(url: String) -> HttpResult` and `http_post(url: String, body: String) -> HttpResult` make a request. A body is sent as JSON.
+- `http_send(method: String, url: String, headers: Array[HttpHeader], body: String) -> HttpResult` also sets headers, such as `[HttpHeader("Authorization", "Bearer " + secret("WEATHER_KEY"))]`.
+- `HttpResult` is `received` or `no_reply`. `received` holds an `HttpReply` with the `code` and `body`, even for codes such as 404 and 500. Both types stay on the server, so copy what the page needs into a record of your own. `no_reply` holds the reason: `timeout`, `unreachable`, `private address`, `too large`, `bad address`, or `bad request`.
+- `url_encode(value: String) -> String` makes a value safe to put in an address.
+- `secret(name: String) -> String` reads a key from the server's environment. If it isn't set, the call fails and the server's log names it. Browser code can't call it. Don't return a key from a server function.
+
+`import std.json[Forecast]` adds `forecast_from_json(text: String) -> Array[Forecast]` and `forecast_to_json(value: Forecast) -> String`. A record named `DayPlan` gets `day_plan_from_json`. Import it once for each record you need. Reading returns an empty list when the text isn't JSON, is over 1 MB, or doesn't fit the type. Extra fields are ignored, but every field in the type must be there and can't be null. An `Int` holds up to 2,147,483,647, so a service's larger numbers don't fit.
+
+`import std.time` adds `wait_ms(ms: Int) -> Bool`, which waits without using the processor.
+
+These limits apply:
+
+- **Time:** a request stops after 3 seconds, or sooner if the call's own five seconds are nearly up. Redirects count toward it.
+- **Size:** a reply over 1 MB is `too large`.
+- **Connections:** at most 1,024 requests to one service, and 16,384 to all of them, run at once. The rest wait within their 3 seconds.
+- **Private addresses:** requests to this computer or a private network are refused, so an address typed by a user can't reach them. This includes the computer's own public addresses and its neighbors on the same IPv6 network. It can't recognize a public address that a cloud provider or router forwards to this computer. The check uses the address the name really leads to, on every connection, including redirects. To let an app call its own internal service, list it in `FLINT_HTTP_ALLOW`, such as `FLINT_HTTP_ALLOW=localhost:9000,billing.internal`. A name without a port allows every port. Proxy settings are ignored.
+- **Redirects:** `http_get` follows up to five. Headers you set are dropped when a redirect leads to another service. A redirect after sending a body isn't followed, and arrives as the reply.
+
+To make several requests at the same time, put them in a [`together` block](language.md#call-several-server-functions-with-together). [Compare packages](../examples/packages/server.fl) does this.
 
 A server function can return any hosted Flint value. A record with an integer `status` field can select the HTTP status for its JSON response.

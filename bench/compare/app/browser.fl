@@ -1,0 +1,1 @@
+fn mount() -> Bool { true }

@@ -1,0 +1,54 @@
+type Point {
+  x: Int
+  y: Int
+}
+
+choice Lookup {
+  found: Point
+  missing: String
+}
+
+server fn point(x: Int) -> Point { Point(x, x * 2) }
+
+server fn lookup(x: Int) -> Lookup {
+  if x > 0 { found(Point(x, 0)) } else { missing("nothing at " + int_text(x)) }
+}
+
+server fn numbers(size: Int) -> Array[Int] {
+  var items: Array[Int] = []
+  var index = 0
+  while index < size {
+    items = array_append(items, index)
+    index = index + 1
+  }
+  items
+}
+
+server fn label(name: String) -> String { "<" + name + ">" }
+
+fn describe(p: Point, found: Lookup, items: Array[Int], name: String) -> String {
+  let place = match found {
+    found(at) { "found " + int_text(at.x) }
+    missing(reason) { reason }
+  }
+  name + " " + int_text(p.x + p.y) + " " + place + " " + int_text(array_count(items))
+}
+
+// Each block's answer must match the same calls made one at a time.
+server fn apart(x: Int) -> String {
+  let p = point(x)
+  let found = lookup(x)
+  let items = numbers(x + 3)
+  let name = label("apart")
+  describe(p, found, items, name)
+}
+
+server fn joined(x: Int) -> String {
+  let name = label("joined")
+  together {
+    let p = point(x)
+    let found: Lookup = lookup(x)
+    let items = numbers(x + 3)
+  }
+  describe(p, found, items, name)
+}

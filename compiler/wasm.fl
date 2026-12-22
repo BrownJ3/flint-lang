@@ -17,17 +17,31 @@ type Column {
   kind: String
 }
 
-type Variant {
+// Where a field or payload is read from: an imported function, or an offset in memory when index is -1.
+type Access {
+  index: Int
+  offset: Int
+  kind: String
+}
+
+// work names the function to write. tag is the case number a choice constructor stores, or -1 for a record.
+type Builtin {
+  work: String
+  size: Int
   tag: Int
-  payload: Int
+}
+
+type Variant {
+  tag: Access
+  payload: Access
   ordinal: Int
   kind: String
 }
 
 type Propagation {
-  tag: Int
-  success: Int
-  failure: Int
+  tag: Access
+  success: Access
+  failure: Access
   target: Int
 }
 
@@ -41,6 +55,12 @@ extern fn utf8(value: String) -> Int
 extern fn float64_bytes(out: Int, value: Float) -> Bool
 extern fn function_count() -> Int
 extern fn import_count() -> Int
+extern fn builtin_count() -> Int
+extern fn builtin_info(index: Int) -> Builtin
+extern fn builtin_offset(index: Int, param: Int) -> Int
+extern fn heap_start() -> Int
+extern fn heap_pages() -> Int
+extern fn check_index() -> Int
 extern fn function_info(index: Int) -> FunctionInfo
 extern fn memory_size() -> Int
 extern fn node_kind(node: Int) -> String
@@ -64,9 +84,12 @@ extern fn list_capacity(list: Int) -> Int
 extern fn column_by_name(list: Int, name: String) -> Column
 extern fn column_by_index(list: Int, index: Int) -> Column
 extern fn function_index(name: String) -> Int
+extern fn start_index(name: String) -> Int
+extern fn finish_index(name: String) -> Int
 extern fn intrinsic_index(name: String) -> Int
-extern fn array_index(name: String, kind: String) -> Int
-extern fn field_index(kind: String, name: String) -> Int
+extern fn array_item(kind: String) -> String
+extern fn array_access(name: String, kind: String) -> Access
+extern fn field_access(kind: String, name: String) -> Access
 extern fn choice_variant(kind: String, name: String) -> Variant
 extern fn literal_index(node: Int) -> Int
 extern fn literal_int(node: Int) -> Int
@@ -128,6 +151,18 @@ fn get(out: Int, index: Int) -> Bool { indexed(out, 32, index) }
 fn put(out: Int, index: Int) -> Bool { indexed(out, 33, index) }
 fn call(out: Int, index: Int) -> Bool { indexed(out, 16, index) }
 
+// Load or store a value at a fixed distance from the address on the stack.
+fn at_offset(out: Int, opcode: Int, kind: String, offset: Int) -> Bool {
+  byte(out, opcode)
+  byte(out, if kind == "Float" { 3 } else { 2 })
+  unsigned(out, offset)
+}
+
+fn read_value(out: Int, access: Access) -> Bool {
+  if access.index >= 0 { call(out, access.index) }
+  else { at_offset(out, if access.kind == "Float" { 43 } else { 40 }, access.kind, access.offset) }
+}
+
 fn begin_if(out: Int, kind: String, wants_value: Bool) -> Bool {
   byte(out, 4)
   byte(out, block_type(kind, wants_value))
@@ -172,6 +207,26 @@ fn begin_loop(out: Int) -> Bool {
   byte(out, 64)
   byte(out, 3)
   byte(out, 64)
+  emit_check(out)
+}
+
+// Count down in the third global. At zero, ask the host whether to go on, and for how many more steps.
+// Without this, a call that never ends would run past its deadline.
+fn emit_check(out: Int) -> Bool {
+  let check = check_index()
+  if check >= 0 {
+    indexed(out, 35, 2)
+    int_const(out, 1)
+    byte(out, 107)
+    indexed(out, 36, 2)
+    indexed(out, 35, 2)
+    byte(out, 69)
+    begin_if(out, "", false)
+    call(out, check)
+    indexed(out, 36, 2)
+    byte(out, 11)
+  }
+  true
 }
 
 fn end_loop(out: Int) -> Bool {
@@ -206,6 +261,74 @@ fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
   end_loop(out)
 }
 
+// A list in memory is its length and the address of its items. The items start with how many are used
+// and how many fit, so lists built by appending can share them.
+fn item_size(kind: String) -> Int { if kind == "Float" { 8 } else { 4 } }
+
+// Turn the items and a position on the stack into the place 8 bytes before that item.
+fn item_address(out: Int, kind: String) -> Bool {
+  int_const(out, item_size(kind))
+  byte(out, 108)
+  byte(out, 106)
+}
+
+fn load_item(out: Int, kind: String) -> Bool {
+  item_address(out, kind)
+  at_offset(out, if kind == "Float" { 43 } else { 40 }, kind, 8)
+}
+
+fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
+  let value = child(node, "value")
+  let kind = node_type(value)
+  let items = allocate_slot(kind)
+  let size = allocate_slot("Int")
+  let cursor = allocate_slot("Int")
+  let element = allocate_slot(array_item(kind))
+  emit_node(out, value, scope, true)
+  put(out, items)
+  get(out, items)
+  let counter = array_access("array_count", kind)
+  read_value(out, counter)
+  put(out, size)
+  let in_memory = counter.index < 0
+  if in_memory {
+    // The loop stays inside the list, so it can read the items without checking each position.
+    get(out, items)
+    at_offset(out, 40, "Int", 4)
+    put(out, items)
+  }
+  int_const(out, 0)
+  put(out, cursor)
+  begin_loop(out)
+  get(out, cursor)
+  get(out, size)
+  byte(out, 78)
+  indexed(out, 13, 1)
+  get(out, items)
+  get(out, cursor)
+  if in_memory { load_item(out, array_item(kind)) }
+  else { read_value(out, array_access("array_at", kind)) }
+  put(out, element)
+  let inside = scope_child(scope)
+  slot_bind(inside, node_name(child(node, "item")), element, -1)
+  emit_block(out, group(node, "body"), inside, false)
+  increment_slot(out, cursor)
+  end_loop(out)
+}
+
+// The value 0 is the empty list.
+fn emit_array(out: Int, node: Int, scope: Int) -> Bool {
+  let items = group(node, "items")
+  int_const(out, 0)
+  var index = 0
+  while index < count(items) {
+    emit_node(out, item(items, index), scope, true)
+    read_value(out, array_access("array_append", node_type(node)))
+    index = index + 1
+  }
+  true
+}
+
 fn emit_address(out: Int, column: Column, slot: Int) -> Bool {
   int_const(out, column.offset)
   get(out, slot)
@@ -226,7 +349,7 @@ fn emit_field(out: Int, node: Int, scope: Int) -> Bool {
   let name = node_name(child(node, "member"))
   if slot.list < 0 {
     get(out, slot.index)
-    call(out, field_index(slot_kind(scope, node_name(node)), name))
+    read_value(out, field_access(slot_kind(scope, node_name(node)), name))
   } else {
     let column = column_by_name(slot.list, name)
     emit_address(out, column, slot.index)
@@ -322,8 +445,8 @@ fn emit_call(out: Int, node: Int, scope: Int) -> Bool {
     index = index + 1
   }
   let name = node_name(node)
-  if name == "array_count" or name == "array_at" {
-    call(out, array_index(name, node_type(item(args, 0))))
+  if name == "array_count" or name == "array_at" or name == "array_append" {
+    read_value(out, array_access(name, node_type(item(args, 0))))
   } else { call(out, function_index(name)) }
 }
 
@@ -357,13 +480,13 @@ fn emit_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
     slot_bind(inside, node_name(child(arm, "binding")), payload, -1)
     if index < size - 1 {
       get(out, tag_slot)
-      call(out, variant.tag)
+      read_value(out, variant.tag)
       int_const(out, variant.ordinal)
       byte(out, 70)
       begin_if(out, node_type(node), wants_value)
     }
     get(out, tag_slot)
-    call(out, variant.payload)
+    read_value(out, variant.payload)
     put(out, payload)
     emit_block(out, group(arm, "body"), inside, wants_value)
     if index < size - 1 { byte(out, 5) }
@@ -417,14 +540,14 @@ fn emit_propagation(out: Int, node: Int, scope: Int) -> Bool {
   put(out, slot)
 
   get(out, slot)
-  call(out, plan.tag)
+  read_value(out, plan.tag)
   byte(out, 69)
   begin_if(out, node_type(node), true)
   get(out, slot)
-  call(out, plan.success)
+  read_value(out, plan.success)
   byte(out, 5)
   get(out, slot)
-  call(out, plan.failure)
+  read_value(out, plan.failure)
   call(out, plan.target)
   byte(out, 15)
   byte(out, 11)
@@ -448,8 +571,47 @@ fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
   else if kind == "negate" { emit_negate(out, node, scope) }
   else if kind == "binary" { emit_binary(out, node, scope) }
   else if kind == "call" { emit_call(out, node, scope) }
+  else if kind == "array" { emit_array(out, node, scope) }
   else if kind == "propagate" { emit_propagation(out, node, scope) }
   else { emitter_error("No WebAssembly lowering for " + kind + ".") }
+}
+
+// Calls that wait, such as http_get, all start before the block waits for any of them. Until then each
+// name's slot holds the number of its started call. Other server functions run in their turn, for now.
+// The names stay visible after the block.
+fn emit_together(out: Int, body: Int, scope: Int) -> Bool {
+  var index = 0
+  while index < count(body) {
+    let statement = item(body, index)
+    let value = child(statement, "value")
+    let start = start_index(node_name(value))
+    if start >= 0 {
+      let args = group(value, "args")
+      var position = 0
+      while position < count(args) {
+        emit_node(out, item(args, position), scope, true)
+        position = position + 1
+      }
+      call(out, start)
+      let slot = allocate_slot(node_type(value))
+      slot_bind(scope, node_name(statement), slot, -1)
+      put(out, slot)
+    } else { emit_assign(out, statement, scope, false) }
+    index = index + 1
+  }
+  index = 0
+  while index < count(body) {
+    let statement = item(body, index)
+    let name = node_name(child(statement, "value"))
+    if start_index(name) >= 0 {
+      let started = slot_lookup(scope, node_name(statement))
+      get(out, started.index)
+      call(out, finish_index(name))
+      put(out, started.index)
+    }
+    index = index + 1
+  }
+  true
 }
 
 fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
@@ -461,7 +623,9 @@ fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   else if kind == "match" { emit_match(out, node, scope, wants_value) }
   else if kind == "assign" or kind == "let" or kind == "var" { emit_assign(out, node, scope, wants_value) }
   else if kind == "while" { emit_while(out, node, scope) }
+  else if kind == "together" { emit_together(out, group(node, "body"), scope) }
   else if kind == "each" { emit_each(out, node, scope) }
+  else if kind == "for" { emit_for(out, node, scope) }
   else if kind == "write" { emit_write(out, node, scope) }
   else if kind == "list" {
     let list = frame_list(node)
@@ -477,6 +641,7 @@ fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
 fn function_body(index: Int, info: FunctionInfo) -> Int {
   let scope = scope_reset(index)
   let code = buffer()
+  emit_check(code)
   emit_block(code, info.body, scope, info.result != "")
   if info.result == "" {
     var cursor = 0
@@ -498,6 +663,247 @@ fn function_body(index: Int, info: FunctionInfo) -> Int {
   }
   append_buffer(body, code)
   body
+}
+
+// Take size bytes from the end of the heap. Nothing is freed, because the memory ends with the call.
+// Failing sets the second global to 1, which tells the host why the call stopped. A bad list index sets it to 2.
+fn allocate_body() -> Int {
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 2)
+  byte(body, 127)
+  let start = 1
+  let pages = 2
+  indexed(body, 35, 0)
+  put(body, start)
+  get(body, start)
+  get(body, 0)
+  byte(body, 106)
+  indexed(body, 36, 0)
+  indexed(body, 35, 0)
+  memory_pages(body)
+  int_const(body, 16)
+  byte(body, 116)
+  byte(body, 75)
+  begin_if(body, "", false)
+  indexed(body, 35, 0)
+  int_const(body, 65535)
+  byte(body, 106)
+  int_const(body, 16)
+  byte(body, 118)
+  memory_pages(body)
+  byte(body, 107)
+  put(body, pages)
+  // Try to double, so a long call grows only a few times. Near the limit, take just what is needed.
+  get(body, pages)
+  memory_pages(body)
+  get(body, pages)
+  memory_pages(body)
+  byte(body, 74)
+  byte(body, 27)
+  grow_failed(body)
+  begin_if(body, "", false)
+  get(body, pages)
+  grow_failed(body)
+  begin_if(body, "", false)
+  int_const(body, 1)
+  indexed(body, 36, 1)
+  byte(body, 0)
+  byte(body, 11)
+  byte(body, 11)
+  byte(body, 11)
+  get(body, start)
+  byte(body, 11)
+  body
+}
+
+fn memory_pages(out: Int) -> Bool {
+  byte(out, 63)
+  byte(out, 0)
+}
+
+fn grow_failed(out: Int) -> Bool {
+  byte(out, 64)
+  byte(out, 0)
+  int_const(out, -1)
+  byte(out, 70)
+}
+
+fn store_kind(out: Int, kind: String, offset: Int) -> Bool {
+  at_offset(out, if kind == "Float" { 57 } else { 54 }, kind, offset)
+}
+
+// Stop the call when the position is outside the list. Comparing without a sign also catches negatives.
+fn item_body(kind: String) -> Int {
+  let body = buffer()
+  byte(body, 0)
+  get(body, 1)
+  get(body, 0)
+  at_offset(body, 40, "Int", 0)
+  byte(body, 79)
+  begin_if(body, "", false)
+  int_const(body, 2)
+  indexed(body, 36, 1)
+  byte(body, 0)
+  byte(body, 11)
+  get(body, 0)
+  at_offset(body, 40, "Int", 4)
+  get(body, 1)
+  load_item(body, kind)
+  byte(body, 11)
+  body
+}
+
+// Only a list that uses every item so far may add one in place. Any other list copies its items first,
+// so appending never changes an older list.
+fn append_body(kind: String) -> Int {
+  let list = 0
+  let value = 1
+  let size = 2
+  let items = 3
+  let larger = 4
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 3)
+  byte(body, 127)
+  get(body, list)
+  at_offset(body, 40, "Int", 0)
+  put(body, size)
+  get(body, list)
+  at_offset(body, 40, "Int", 4)
+  put(body, items)
+
+  get(body, items)
+  at_offset(body, 40, "Int", 0)
+  get(body, size)
+  byte(body, 71)
+  get(body, items)
+  at_offset(body, 40, "Int", 4)
+  get(body, size)
+  byte(body, 70)
+  byte(body, 114)
+  begin_if(body, "", false)
+  larger_size(body, size)
+  int_const(body, item_size(kind))
+  byte(body, 108)
+  int_const(body, 8)
+  byte(body, 106)
+  call(body, intrinsic_index("allocate"))
+  put(body, larger)
+  get(body, larger)
+  larger_size(body, size)
+  store_kind(body, "Int", 4)
+  get(body, larger)
+  int_const(body, 8)
+  byte(body, 106)
+  get(body, items)
+  int_const(body, 8)
+  byte(body, 106)
+  get(body, size)
+  int_const(body, item_size(kind))
+  byte(body, 108)
+  byte(body, 252)
+  byte(body, 10)
+  byte(body, 0)
+  byte(body, 0)
+  get(body, larger)
+  put(body, items)
+  byte(body, 11)
+
+  get(body, items)
+  get(body, size)
+  item_address(body, kind)
+  get(body, value)
+  store_kind(body, kind, 8)
+  increment_slot(body, size)
+  get(body, items)
+  get(body, size)
+  store_kind(body, "Int", 0)
+
+  int_const(body, 8)
+  call(body, intrinsic_index("allocate"))
+  put(body, larger)
+  get(body, larger)
+  get(body, size)
+  store_kind(body, "Int", 0)
+  get(body, larger)
+  get(body, items)
+  store_kind(body, "Int", 4)
+  get(body, larger)
+  byte(body, 11)
+  body
+}
+
+// Room for twice as many items, plus 4.
+fn larger_size(out: Int, size: Int) -> Bool {
+  get(out, size)
+  int_const(out, 2)
+  byte(out, 108)
+  int_const(out, 4)
+  byte(out, 106)
+}
+
+fn builtin_body(index: Int, info: FunctionInfo) -> Int {
+  let plan = builtin_info(index)
+  if plan.work == "allocate" { allocate_body() }
+  else if plan.work == "at" { item_body(info.result) }
+  else if plan.work == "append" { append_body(array_at(info.params, 1)) }
+  else { constructor_body(index, info) }
+}
+
+// Take the space here while there is room, because records are made often and a call costs more than
+// the work itself. Otherwise put the heap back and let the allocator grow the memory.
+fn allocate_inline(out: Int, size: Int, slot: Int) -> Bool {
+  indexed(out, 35, 0)
+  put(out, slot)
+  get(out, slot)
+  int_const(out, size)
+  byte(out, 106)
+  indexed(out, 36, 0)
+  indexed(out, 35, 0)
+  memory_pages(out)
+  int_const(out, 16)
+  byte(out, 116)
+  byte(out, 75)
+  begin_if(out, "", false)
+  get(out, slot)
+  indexed(out, 36, 0)
+  int_const(out, size)
+  call(out, intrinsic_index("allocate"))
+  put(out, slot)
+  byte(out, 11)
+}
+
+fn constructor_body(index: Int, info: FunctionInfo) -> Int {
+  let plan = builtin_info(index)
+  let params = info.params
+  let value = array_count(params)
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 1)
+  byte(body, 127)
+  allocate_inline(body, plan.size, value)
+  if plan.tag >= 0 {
+    get(body, value)
+    int_const(body, plan.tag)
+    store_kind(body, "Int", 0)
+  }
+  var param = 0
+  while param < value {
+    get(body, value)
+    get(body, param)
+    store_kind(body, array_at(params, param), builtin_offset(index, param))
+    param = param + 1
+  }
+  get(body, value)
+  byte(body, 11)
+  body
+}
+
+fn export_item(out: Int, name: String, kind: Int, index: Int) -> Bool {
+  text(out, name)
+  byte(out, kind)
+  unsigned(out, index)
 }
 
 fn function_type(out: Int, info: FunctionInfo) -> Bool {
@@ -564,18 +970,49 @@ fn emit_module() -> Int {
   section(module, 3, functions)
 
   let size = memory_size()
-  if size > 0 {
+  let heap = heap_start()
+  if size > 0 or heap > 0 {
     let memory = buffer()
     byte(memory, 1)
-    byte(memory, 0)
-    unsigned(memory, (size + 65535) / 65536)
+    byte(memory, if heap > 0 { 1 } else { 0 })
+    unsigned(memory, if heap > 0 { (heap + 65535) / 65536 } else { (size + 65535) / 65536 })
+    if heap > 0 { unsigned(memory, heap_pages()) }
     section(module, 5, memory)
+  }
+  if heap > 0 {
+    let globals = buffer()
+    let checked = check_index() >= 0
+    byte(globals, if checked { 3 } else { 2 })
+    byte(globals, 127)
+    byte(globals, 1)
+    int_const(globals, heap)
+    byte(globals, 11)
+    byte(globals, 127)
+    byte(globals, 1)
+    int_const(globals, 0)
+    byte(globals, 11)
+    if checked {
+      byte(globals, 127)
+      byte(globals, 1)
+      int_const(globals, 1)
+      byte(globals, 11)
+    }
+    section(module, 6, globals)
   }
 
   let exports = buffer()
+  let first = imports + builtin_count()
   let extra = if size > 0 { 1 } else { 0 }
-  unsigned(exports, defined + extra)
-  index = imports
+  let internal = if heap > 0 { 4 } else { 0 }
+  unsigned(exports, total - first + extra + internal)
+  // A colon cannot appear in a Flint name, so these never clash with a function.
+  if heap > 0 {
+    export_item(exports, "flint:memory", 2, 0)
+    export_item(exports, "flint:allocate", 0, intrinsic_index("allocate"))
+    export_item(exports, "flint:heap", 3, 0)
+    export_item(exports, "flint:failure", 3, 1)
+  }
+  index = first
   while index < total {
     let info = function_info(index)
     text(exports, info.name)
@@ -594,7 +1031,8 @@ fn emit_module() -> Int {
   unsigned(code, defined)
   index = imports
   while index < total {
-    sized(code, function_body(index, function_info(index)))
+    if index < first { sized(code, builtin_body(index, function_info(index))) }
+    else { sized(code, function_body(index, function_info(index))) }
     index = index + 1
   }
   section(module, 10, code)

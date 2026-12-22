@@ -1,0 +1,28 @@
+import std.browser
+import std.form[Pair]
+
+fn mount() -> Bool {
+  document_title("Compare packages")
+  let main = element("app", "main", "", "")
+  element(main, "h1", "", "Compare npm packages")
+  bind_form(main, "pair", PairLabels("First package", "Second package"), "Compare")
+  element(main, "p", "result", "")
+  form_ready("pair")
+}
+
+fn submit_form(input: Pair) -> Bool {
+  match compare(input) {
+    compared(both) {
+      set_text("result", describe(both.first) + " " + describe(both.second))
+      form_message("pair", "")
+    }
+    problem(message) {
+      set_text("result", "")
+      form_message("pair", message)
+    }
+  }
+}
+
+fn describe(entry: Downloads) -> String {
+  entry.package + " had " + int_text(entry.downloads) + " downloads last week."
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
@@ -14,12 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
 )
 
-//go:embed compiler.js hosted.js style.css runtime/browser.js runtime/native.js runtime/shell.html runtime/source.html runtime/dev.js starter/browser.fl starter/server.fl docs/llms.txt std/browser.fl std/storage.fl std/sqlite.fl std/form.fl std/collection.fl runtime/bootstrap.js compiler/lexer.fl compiler/expressions.fl compiler/program.fl compiler/types.fl runtime/typecheck.js compiler/wasm.fl runtime/codegen.js
+//go:embed compiler.js hosted.js style.css runtime/browser.js runtime/native.js runtime/shell.html runtime/source.html runtime/dev.js starter/browser.fl starter/server.fl docs/llms.txt std/browser.fl std/storage.fl std/sqlite.fl std/form.fl std/collection.fl std/http.fl std/json.fl std/time.fl runtime/bootstrap.js compiler/lexer.fl compiler/expressions.fl compiler/program.fl compiler/types.fl runtime/typecheck.js compiler/wasm.fl runtime/codegen.js runtime/stages.json
 var files embed.FS
 
 type asset struct {
@@ -36,7 +38,7 @@ type runtimeServer struct {
 }
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := start(os.Args[1:]); err != nil {
 		if !errors.Is(err, errCheckFailed) {
 			fmt.Fprintln(os.Stderr, err)
 		}
@@ -44,10 +46,37 @@ func main() {
 	}
 }
 
+func start(args []string) error {
+	program, err := os.Executable()
+	if err != nil {
+		return run(args)
+	}
+	built, err := readBuiltApp(program)
+	if err != nil {
+		return err
+	}
+	if built == nil {
+		return run(args)
+	}
+	if len(args) != 0 {
+		return errors.New("This is a built Flint app. Start it with no arguments. It uses FLINT_HOST, FLINT_PORT, FLINT_DATA_DIR, and FLINT_WORKERS.")
+	}
+	return serve("data", func(builder *appBuilder) (http.Handler, func(), string, error) {
+		app := built.server()
+		if err := builder.start(app); err != nil {
+			return nil, nil, "", err
+		}
+		return app, app.workers.close, "The app is running at", nil
+	})
+}
+
 func run(args []string) error {
-	const usage = "Usage:\n  flint new <app-directory>\n  flint run <app-directory>\n  flint dev <app-directory>\n  flint check <app-directory> [--json]"
+	const usage = "Usage:\n  flint new <app-directory>\n  flint run <app-directory>\n  flint dev <app-directory>\n  flint check <app-directory> [--json]\n  flint build <app-directory> [-o <file>] [--target <system>/<processor>]"
 	if len(args) > 0 && args[0] == "check" {
 		return checkApp(args[1:], os.Stdout, os.Stderr)
+	}
+	if len(args) > 0 && args[0] == "build" {
+		return buildCommand(args[1:], os.Stdout, os.Stderr)
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Println(usage)
@@ -64,6 +93,29 @@ func run(args []string) error {
 		return nil
 	}
 
+	if args[0] == "dev" && os.Getenv("FLINT_HOST") != "" {
+		return errors.New("flint dev can show private server code in errors, so it only serves this computer. Unset FLINT_HOST, or use flint run.")
+	}
+	return serve(filepath.Join(args[1], "data"), func(builder *appBuilder) (http.Handler, func(), string, error) {
+		if args[0] == "dev" {
+			dev := startDevelopment(args[1], builder)
+			return dev, dev.close, "Flint is watching server.fl and browser.fl at", nil
+		}
+		app, err := builder.build(readAppSources(args[1]))
+		if err != nil {
+			return nil, nil, "", err
+		}
+		return app, app.workers.close, "Flint is running at", nil
+	})
+}
+
+// serve opens the port and storage, then answers requests with whatever prepare returns.
+func serve(directory string, prepare func(*appBuilder) (http.Handler, func(), string, error)) error {
+	// Only this computer can connect unless FLINT_HOST says otherwise, such as 0.0.0.0 on a server.
+	host := os.Getenv("FLINT_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
 	port := 8787
 	if raw := os.Getenv("FLINT_PORT"); raw != "" {
 		number, err := strconv.Atoi(raw)
@@ -73,11 +125,10 @@ func run(args []string) error {
 		port = number
 	}
 
-	directory := os.Getenv("FLINT_DATA_DIR")
-	if directory == "" {
-		directory = filepath.Join(args[1], "data")
+	if chosen := os.Getenv("FLINT_DATA_DIR"); chosen != "" {
+		directory = chosen
 	}
-	count := min(4, max(2, runtime.GOMAXPROCS(0)))
+	count := min(16, max(2, runtime.GOMAXPROCS(0)))
 	if raw := os.Getenv("FLINT_WORKERS"); raw != "" {
 		number, err := strconv.Atoi(raw)
 		if err != nil || number < 1 || number > 32 {
@@ -86,10 +137,11 @@ func run(args []string) error {
 		count = number
 	}
 
+	raiseCollectionFloor()
 	if err := os.MkdirAll(directory, 0755); err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	listener, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return err
 	}
@@ -97,25 +149,30 @@ func run(args []string) error {
 
 	builder := appBuilder{directory: directory, count: count}
 	defer builder.close()
-	var handler http.Handler
-	if args[0] == "dev" {
-		dev := startDevelopment(args[1], &builder)
-		defer dev.close()
-		handler = dev
-		fmt.Printf("Flint is watching server.fl and browser.fl at http://%s/\n", listener.Addr())
-	} else {
-		app, err := builder.build(readAppSources(args[1]))
-		if err != nil {
-			return err
-		}
-		defer app.workers.close()
-		handler = app
-		fmt.Printf("Flint is running at http://%s/\n", listener.Addr())
+	handler, stop, message, err := prepare(&builder)
+	if err != nil {
+		return err
 	}
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	defer stop()
+	fmt.Printf("%s http://%s/\n", message, listener.Addr())
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
 	err = server.Serve(listener)
 	_ = server.Shutdown(context.Background())
 	return err
+}
+
+// heapFloor is never read or written, so it takes address space but no real memory.
+var heapFloor []byte
+
+// raiseCollectionFloor lets about 64 MB of garbage build up before a collection. A server that holds
+// little data would otherwise collect after every few megabytes, which took a third of its speed.
+// Collecting at 50% growth instead of 100% keeps the garbage small when thousands of calls are waiting.
+// Setting GOGC chooses the timing yourself.
+func raiseCollectionFloor() {
+	if os.Getenv("GOGC") == "" {
+		heapFloor = make([]byte, 128<<20)
+		debug.SetGCPercent(50)
+	}
 }
 
 func mustEmbed(path string) []byte {
@@ -130,6 +187,9 @@ type appSources struct {
 	server, browser string
 	readError       string
 	missingFile     string
+	memory          bool // values in memory on both sides
+	serverMemory    bool // values in memory on the server only
+	heapStart       int  // tests only
 }
 
 func readAppSources(dir string) appSources {
@@ -141,7 +201,10 @@ func readAppSources(dir string) appSources {
 	if err != nil {
 		return appSources{readError: err.Error(), missingFile: "browser.fl"}
 	}
-	return appSources{server: string(server), browser: string(browser)}
+	// The server keeps values in memory unless FLINT_VALUES=outside. FLINT_VALUES=memory tries the
+	// unfinished browser side too. See docs/plans/values-in-memory.md.
+	values := os.Getenv("FLINT_VALUES")
+	return appSources{server: string(server), browser: string(browser), memory: values == "memory", serverMemory: values != "outside"}
 }
 
 type appBuilder struct {
@@ -157,23 +220,27 @@ func (builder *appBuilder) build(sources appSources) (*runtimeServer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := builder.start(app); err != nil {
+		return nil, err
+	}
+	return app, nil
+}
 
+// start opens the storage a compiled app needs and gets it ready for requests.
+func (builder *appBuilder) start(app *runtimeServer) (err error) {
 	backend := &storage{directory: builder.directory}
 	if app.sqlite {
 		if builder.db == nil {
 			builder.db, err = openSQLiteRuntime(builder.directory, builder.count)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 		backend.db = builder.db
 	}
 	app.workers, err = startRequestWorkers(backend, app.image, builder.count)
-	if err != nil {
-		return nil, err
-	}
 	app.image = nil
-	return app, nil
+	return err
 }
 
 func (builder *appBuilder) close() {
@@ -194,27 +261,19 @@ func compileSources(vm *engine, sources appSources) (*linkedApp, error) {
 	if sources.readError != "" {
 		return nil, &buildDiagnostic{File: sources.missingFile, Severity: "error", Message: sources.readError}
 	}
-	for _, script := range []string{"compiler.js", "hosted.js", "runtime/bootstrap.js", "runtime/typecheck.js", "runtime/codegen.js", "runtime/native.js"} {
-		if _, err := vm.eval(string(mustEmbed(script))); err != nil {
-			return nil, fmt.Errorf("%s: %w", script, err)
-		}
+	library, compilerSources, err := loadCompiler(vm)
+	if err != nil {
+		return nil, err
 	}
-
-	library := map[string]string{
-		"browser":    string(mustEmbed("std/browser.fl")),
-		"storage":    string(mustEmbed("std/storage.fl")),
-		"sqlite":     string(mustEmbed("std/sqlite.fl")),
-		"collection": string(mustEmbed("std/collection.fl")),
-		"form":       string(mustEmbed("std/form.fl")),
+	var memory any = sources.memory
+	if sources.heapStart > 0 {
+		memory = map[string]int{"start": sources.heapStart}
 	}
-	compilerSources := map[string]string{
-		"lexer":       string(mustEmbed("compiler/lexer.fl")),
-		"expressions": string(mustEmbed("compiler/expressions.fl")),
-		"program":     string(mustEmbed("compiler/program.fl")),
-		"types":       string(mustEmbed("compiler/types.fl")),
-		"wasm":        string(mustEmbed("compiler/wasm.fl")),
+	serverMemory := memory
+	if !sources.memory && sources.serverMemory {
+		serverMemory = true
 	}
-	output, err := vm.call("prepareNative", sources.server, sources.browser, library, compilerSources)
+	output, err := vm.call("prepareNative", sources.server, sources.browser, library, compilerSources, shippedStages(), memory, serverMemory)
 	if err != nil {
 		return nil, err
 	}
@@ -233,8 +292,12 @@ func prepareSources(vm *engine, sources appSources) (*runtimeServer, error) {
 	if err != nil {
 		return nil, err
 	}
+	shell := mustEmbed("runtime/shell.html")
+	if sources.memory {
+		shell = bytes.Replace(shell, []byte(`<div id="app"`), []byte(`<div id="app" data-flint-values="memory"`), 1)
+	}
 	assets := map[string]asset{
-		"/":                         {mustEmbed("runtime/shell.html"), "text/html"},
+		"/":                         {shell, "text/html"},
 		"/server.fl":                {[]byte(linked.Shared), "text/plain"},
 		"/browser.fl":               {[]byte(sources.browser), "text/plain"},
 		"/_flint/compiler.js":       {mustEmbed("compiler.js"), "text/javascript"},
@@ -275,6 +338,10 @@ func prepareSources(vm *engine, sources appSources) (*runtimeServer, error) {
 
 func (app *runtimeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path == "/rpc" {
+		app.rpcBatch(w, r)
+		return
+	}
 	if route, ok := strings.CutPrefix(r.URL.Path, "/rpc/"); ok {
 		app.rpc(w, r, route)
 		return
@@ -293,29 +360,8 @@ func (app *runtimeServer) rpc(w http.ResponseWriter, r *http.Request, route stri
 		fail(w, 404, "Flint server function not found.")
 		return
 	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		fail(w, 405, "Use POST.")
-		return
-	}
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		fail(w, 415, "Send application/json.")
-		return
-	}
-
-	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16384))
-	if err != nil {
-		var sizeError *http.MaxBytesError
-		if errors.As(err, &sizeError) {
-			fail(w, 413, "Request is too large.")
-		} else {
-			fail(w, 400, "Could not read the request.")
-		}
-		return
-	}
-	if !json.Valid(payload) {
-		fail(w, 400, "Send valid JSON.")
+	payload, ok := readJSON(w, r, maxCallBytes)
+	if !ok {
 		return
 	}
 	var args []json.RawMessage
@@ -324,6 +370,61 @@ func (app *runtimeServer) rpc(w http.ResponseWriter, r *http.Request, route stri
 		return
 	}
 	reply, err := app.workers.call(r.Context(), route, args)
+	answer(w, reply, err)
+}
+
+// rpcBatch runs the calls of one together block.
+func (app *runtimeServer) rpcBatch(w http.ResponseWriter, r *http.Request) {
+	payload, ok := readJSON(w, r, maxBatchBytes)
+	if !ok {
+		return
+	}
+	calls, status, message := readBatch(payload)
+	if status != 0 {
+		fail(w, status, message)
+		return
+	}
+	for _, call := range calls {
+		if !app.routes[call.route] {
+			fail(w, 404, "Flint server function not found.")
+			return
+		}
+	}
+	reply, err := app.workers.batch(r.Context(), calls)
+	answer(w, reply, err)
+}
+
+// readJSON checks a call's method, type, and size. It has already replied when ok is false.
+func readJSON(w http.ResponseWriter, r *http.Request, limit int64) (payload []byte, ok bool) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		fail(w, 405, "Use POST.")
+		return nil, false
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		fail(w, 415, "Send application/json.")
+		return nil, false
+	}
+
+	payload, err = io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		var sizeError *http.MaxBytesError
+		if errors.As(err, &sizeError) {
+			fail(w, 413, "Request is too large.")
+		} else {
+			fail(w, 400, "Could not read the request.")
+		}
+		return nil, false
+	}
+	if !json.Valid(payload) {
+		fail(w, 400, "Send valid JSON.")
+		return nil, false
+	}
+	return payload, true
+}
+
+func answer(w http.ResponseWriter, reply rpcReply, err error) {
 	if errors.Is(err, errRuntimeBusy) {
 		w.Header().Set("Retry-After", "1")
 		fail(w, http.StatusServiceUnavailable, "Flint is busy. Try again shortly.")

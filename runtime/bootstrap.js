@@ -54,7 +54,10 @@ function parserBridge(state, FlintDiagnostic) {
     match: (t, a, b) => ({ kind: 'match', token: t, value: node(a), cases: node(b) }),
     case: (t, a, b) => ({ tag: t, binding: token(a), body: node(b) }),
     return: (t, a) => ({ kind: 'return', token: t, value: node(a) }),
+    array: (t, a) => ({ kind: 'array', token: t, items: node(a) }),
+    for: (t, a, b, c) => ({ kind: 'for', token: t, item: token(a), value: node(b), body: node(c) }),
     while: (t, a, b) => ({ kind: 'while', token: t, condition: node(a), body: node(b) }),
+    together: (t, a) => ({ kind: 'together', token: t, body: node(a) }),
     each: (t, a, b) => ({ kind: 'each', token: t, item: token(a), body: node(b) }),
     let: (t, a) => ({ kind: 'let', token: t, value: node(a) }),
     var: (t, a) => ({ kind: 'var', token: t, value: node(a) }),
@@ -82,6 +85,7 @@ function parserBridge(state, FlintDiagnostic) {
     sequence: () => store([]),
     append_node: (list, item) => Boolean(node(list).push(node(item))),
     syntax: (kind, cursor, ...args) => store(shapes[kind](token(cursor), ...args)),
+    annotate(handle, type) { node(handle).annotation = type; return handle; },
     parameter: (cursor, type) => store({ token: token(cursor), type }),
     function_node(cursor, params, result, serverCursor, body, opening, end) {
       const signature = {
