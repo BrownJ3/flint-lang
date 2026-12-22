@@ -33,10 +33,13 @@ fn address(name: String) -> String {
 fn count(name: String, result: HttpResult) -> Count {
   match result {
     received(reply) {
-      let found = downloads_from_json(reply.body)
-      if array_count(found) == 1 { counted(array_at(found, 0)) }
-      else if reply.code == 404 { uncounted("npm has no package called " + name + ".") }
-      else { uncounted("npm couldn't answer. Try again in a minute.") }
+      match downloads_from_json(reply.body) {
+        some(found) { counted(found) }
+        none {
+          if reply.code == 404 { uncounted("npm has no package called " + name + ".") }
+          else { uncounted("npm couldn't answer. Try again in a minute.") }
+        }
+      }
     }
     no_reply(reason) { uncounted("npm isn't answering. Try again in a minute.") }
   }

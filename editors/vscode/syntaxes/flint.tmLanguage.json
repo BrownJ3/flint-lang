@@ -14,6 +14,7 @@
     { "name": "storage.modifier.flint", "match": "\\b(?:server|extern|game|let|var)\\b" },
     { "name": "keyword.operator.logical.flint", "match": "\\b(?:and|or)\\b" },
     { "name": "constant.language.boolean.flint", "match": "\\b(?:true|false)\\b" },
+    { "name": "constant.language.none.flint", "match": "\\bnone\\b(?!\\s*\\()" },
     { "name": "constant.numeric.flint", "match": "(?<![A-Za-z0-9_])[0-9]+(?:\\.[0-9]+)?" },
     { "name": "support.type.flint", "match": "\\b(?:Int|Float|Bool|String|Array|List)\\b" },
     { "name": "entity.name.type.flint", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" },

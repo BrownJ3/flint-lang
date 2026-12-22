@@ -63,10 +63,9 @@ server fn part(value: String) -> String { url_encode(value) }
 server fn pause(ms: Int) -> Bool { wait_ms(ms) }
 server fn missing_key() -> String { secret("FLINT_TEST_UNSET") }
 server fn read(text: String) -> String {
-  let found = forecast_from_json(text)
-  if array_count(found) == 0 { "no" } else {
-    let forecast = array_at(found, 0)
-    forecast.city + " " + int_text(array_count(forecast.hours))
+  match forecast_from_json(text) {
+    some(forecast) { forecast.city + " " + int_text(array_count(forecast.hours)) }
+    none { "no" }
   }
 }
 server fn write(title: String, count: Int) -> String { day_plan_to_json(DayPlan(title, count)) }

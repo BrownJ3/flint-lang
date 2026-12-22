@@ -17,7 +17,8 @@ type Column {
   kind: String
 }
 
-// Where a field or payload is read from: an imported function, or an offset in memory when index is -1.
+// Where a field or payload is read from: an imported function, an offset in memory when index is -1,
+// or the value itself when index is -2.
 type Access {
   index: Int
   offset: Int
@@ -89,7 +90,9 @@ extern fn finish_index(name: String) -> Int
 extern fn intrinsic_index(name: String) -> Int
 extern fn array_item(kind: String) -> String
 extern fn array_access(name: String, kind: String) -> Access
+extern fn optional_access(operation: String, kind: String) -> Access
 extern fn field_access(kind: String, name: String) -> Access
+extern fn optional_type(kind: String) -> Bool
 extern fn choice_variant(kind: String, name: String) -> Variant
 extern fn literal_index(node: Int) -> Int
 extern fn literal_int(node: Int) -> Int
@@ -160,6 +163,7 @@ fn at_offset(out: Int, opcode: Int, kind: String, offset: Int) -> Bool {
 
 fn read_value(out: Int, access: Access) -> Bool {
   if access.index >= 0 { call(out, access.index) }
+  else if access.index == -2 { true }
   else { at_offset(out, if access.kind == "Float" { 43 } else { 40 }, access.kind, access.offset) }
 }
 
@@ -437,16 +441,65 @@ fn emit_binary(out: Int, node: Int, scope: Int) -> Bool {
   }
 }
 
+// A missing optional is 0. A record, choice, or string is never 0, so it stands for itself.
+// A number, Bool, or list can be 0, so it goes in a box.
+fn emit_value_or(out: Int, args: Int, scope: Int) -> Bool {
+  let kind = node_type(item(args, 0))
+  let value = allocate_slot(kind)
+  emit_node(out, item(args, 0), scope, true)
+  put(out, value)
+  let present = node_type(item(args, 1))
+  let fallback = allocate_slot(present)
+  emit_node(out, item(args, 1), scope, true)
+  put(out, fallback)
+  get(out, value)
+  begin_if(out, present, true)
+  get(out, value)
+  read_value(out, optional_access("value", kind))
+  byte(out, 5)
+  get(out, fallback)
+  byte(out, 11)
+}
+
+fn emit_array_get(out: Int, node: Int, args: Int, scope: Int) -> Bool {
+  let kind = node_type(item(args, 0))
+  let items = allocate_slot(kind)
+  let index = allocate_slot("Int")
+  emit_node(out, item(args, 0), scope, true)
+  put(out, items)
+  emit_node(out, item(args, 1), scope, true)
+  put(out, index)
+  // Comparing without a sign also catches negatives.
+  get(out, index)
+  get(out, items)
+  read_value(out, array_access("array_count", kind))
+  byte(out, 73)
+  begin_if(out, node_type(node), true)
+  get(out, items)
+  get(out, index)
+  read_value(out, array_access("array_at", kind))
+  read_value(out, optional_access("some", node_type(node)))
+  byte(out, 5)
+  int_const(out, 0)
+  byte(out, 11)
+}
+
 fn emit_call(out: Int, node: Int, scope: Int) -> Bool {
+  // Sprite code can use these names for its own functions, so the types decide which one this is.
   let args = group(node, "args")
+  let first = if count(args) > 0 { node_type(item(args, 0)) } else { "" }
+  if node_name(node) == "value_or" and optional_type(first) { return emit_value_or(out, args, scope) }
+  if node_name(node) == "array_get" and optional_type(node_type(node)) { return emit_array_get(out, node, args, scope) }
   var index = 0
   while index < count(args) {
     emit_node(out, item(args, index), scope, true)
     index = index + 1
   }
   let name = node_name(node)
-  if name == "array_count" or name == "array_at" or name == "array_append" {
-    read_value(out, array_access(name, node_type(item(args, 0))))
+  if array_item(first) != "" and (name == "array_count" or name == "array_at" or name == "array_append") {
+    read_value(out, array_access(name, first))
+  } else if name == "some" and optional_type(node_type(node)) {
+    read_value(out, optional_access(name, node_type(node)))
   } else { call(out, function_index(name)) }
 }
 
@@ -464,8 +517,38 @@ fn emit_if(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   true
 }
 
+fn emit_optional_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
+  let subject = child(node, "value")
+  let kind = node_type(subject)
+  let value = allocate_slot(kind)
+  emit_node(out, subject, scope, true)
+  put(out, value)
+  let cases = group(node, "cases")
+  let first = item(cases, 0)
+  let second = item(cases, 1)
+  let some_first = node_name(child(first, "tag")) == "some"
+  let present = if some_first { first } else { second }
+  let missing = if some_first { second } else { first }
+  let access = optional_access("value", kind)
+  let payload = allocate_slot(access.kind)
+  let inside = scope_child(scope)
+  slot_bind(inside, node_name(child(present, "binding")), payload, -1)
+  get(out, value)
+  begin_if(out, node_type(node), wants_value)
+  get(out, value)
+  read_value(out, access)
+  put(out, payload)
+  emit_block(out, group(present, "body"), inside, wants_value)
+  byte(out, 5)
+  emit_block(out, group(missing, "body"), scope_child(scope), wants_value)
+  byte(out, 11)
+  if node_type(node) == "!return" { byte(out, 0) }
+  true
+}
+
 fn emit_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   let subject = child(node, "value")
+  if optional_type(node_type(subject)) { return emit_optional_match(out, node, scope, wants_value) }
   emit_node(out, subject, scope, true)
   let tag_slot = allocate_slot("Int")
   put(out, tag_slot)
@@ -565,7 +648,8 @@ fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
     } else { int_const(out, literal_int(node)) }
   } else if kind == "read" {
     let slot = slot_lookup(scope, node_name(node))
-    get(out, slot.index)
+    // The checker allows only one name without a slot, which is none.
+    if slot.index < 0 { int_const(out, 0) } else { get(out, slot.index) }
   } else if kind == "field" { emit_field(out, node, scope) }
   else if kind == "push" { emit_push(out, node, scope) }
   else if kind == "negate" { emit_negate(out, node, scope) }

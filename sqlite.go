@@ -253,13 +253,25 @@ func (db *sqliteDB) call(operation string, args []json.RawMessage) (any, error) 
 		return db.run(first, true, values...)
 	}
 	if !recordKey.MatchString(first) {
-		if operation == "sqlite_get" {
+		switch operation {
+		case "sqlite_get":
 			return []json.RawMessage{}, nil
+		case "sqlite_find":
+			return nil, nil
 		}
 		return false, nil
 	}
 	if operation == "sqlite_get" {
 		return db.run("SELECT record FROM records WHERE id = ?", true, first)
+	}
+	if operation == "sqlite_find" {
+		rows, err := db.run("SELECT record FROM records WHERE id = ?", true, first)
+		if err != nil || len(rows) == 0 {
+			return nil, err
+		}
+		var record any
+		err = json.Unmarshal(rows[0], &record)
+		return record, err
 	}
 	if operation == "sqlite_update" {
 		var field, version string

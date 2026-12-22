@@ -756,7 +756,11 @@ const Flint = (() => {
         const model = records.find(entry => entry.token.value === record?.value);
         if (!model) fail(token, 'Use import std.form[Record] with a declared record type.');
         for (const field of model.fields) {
-          if (!own(types, field.type) && field.type !== 'String') {
+          if (field.type === 'Bool?') {
+            fail(field.token, 'A bound form field can\'t be Bool?.', 'A checkbox is on or off. Use Bool, or a choice with three cases outside the form.');
+          }
+          const type = field.type.replace(/\?$/, '');
+          if (!own(types, type) && type !== 'String') {
             fail(field.token, 'A bound form field needs type String, Int, Float, or Bool.');
           }
         }
@@ -777,8 +781,7 @@ const Flint = (() => {
       const specialize = type => {
         if (!record) return type;
         if (module === 'form' && type === 'Labels') return formBinding.labels;
-        if (type === 'Record') return record.value;
-        return type === 'Array[Record]' ? 'Array[' + record.value + ']' : type;
+        return type.replace(/\bRecord\b/, record.value);
       };
       const prefix = module === 'json' ? record.value.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').toLowerCase() : '';
       for (const fn of added.functions) {
@@ -829,12 +832,14 @@ const Flint = (() => {
     const valueType = type => own(types, type) ? types[type] : 0x7f;
     const arrays = new Map();
     function noteArrays(type) {
+      if (type.endsWith('?')) return noteArrays(type.slice(0, -1));
       if (!type.startsWith('Array[')) return;
       const element = type.slice(6, -1);
       noteArrays(element);
       arrays.set(type, element);
     }
     function checkType(type, token) {
+      if (host && checkProgram && type.endsWith('?')) return checkType(type.slice(0, -1), token);
       if (host && type.startsWith('Array[')) {
         checkType(type.slice(6, -1), token);
         noteArrays(type);
@@ -908,7 +913,7 @@ const Flint = (() => {
       return signature;
     }
     const inMemory = field => ({ index: -1, offset: field.offset, result: field.type });
-    const hosted = host ? { literals: [], records: new Map(), arrays: new Map(), choices: new Map() } : null;
+    const hosted = host ? { literals: [], records: new Map(), arrays: new Map(), optionals: new Map(), choices: new Map() } : null;
     function addImport(module, name, params, result, metadata = {}) {
       const signature = { module, name, params, result, index: imports.length, ...metadata };
       imports.push(signature);
@@ -941,14 +946,36 @@ const Flint = (() => {
       }
       operations[operation] = addImport('flint', operation + ':' + type, [{ type }, ...params], result, { kind: 'array_' + operation });
     }
+    // Records, choices, and strings are never 0, so an optional one needs no box. In memory, a box is a
+    // record with one field, and two versions cover all types.
+    function useOptional(type, operation) {
+      if (!hosted.optionals.has(type)) hosted.optionals.set(type, {});
+      const operations = hosted.optionals.get(type);
+      if (operations[operation]) return;
+      const present = type.slice(0, -1);
+      if (!own(types, present) && !present.startsWith('Array[')) {
+        operations[operation] = { index: -2, result: present };
+      } else if (!layouts) {
+        operations[operation] = operation === 'some'
+          ? addImport('flint', 'some:' + type, [{ type: present }], type, { kind: 'some' })
+          : addImport('flint', 'value:' + type, [{ type }], present, { kind: 'value' });
+      } else if (operation === 'value') {
+        operations[operation] = inMemory({ type: present, offset: 0 });
+      } else {
+        const kind = present === 'Float' ? 'Float' : 'Int';
+        const name = 'some:' + kind;
+        operations[operation] = builtins.find(entry => entry.name === name)
+          ?? addBuiltin(name, [{ type: kind }], kind + '?', { work: 'new', size: 8, tag: -1, offsets: [0] });
+      }
+    }
     function useStart(name) {
       const signature = signatures.get(name);
       signature.start ??= addImport('flint', 'start:' + name, signature.params, 'Int', { kind: 'start', field: name });
       signature.finish ??= addImport('flint', 'finish:' + name, [{ type: 'Int' }], signature.result, { kind: 'finish', field: name });
     }
-    const arrayFunctions = new Set(['array_count', 'array_at', 'array_append']);
+    const genericFunctions = new Set(['array_count', 'array_at', 'array_append', 'array_get', 'some', 'value_or']);
     function declare(name, signature, token) {
-      if (signatures.has(name) || (hosted && arrayFunctions.has(name))) fail(token, 'Duplicate function or constructor ' + name + '.');
+      if (signatures.has(name) || (hosted && genericFunctions.has(name))) fail(token, 'Duplicate function or constructor ' + name + '.');
       signatures.set(name, signature);
     }
     if (hosted) {
@@ -1045,7 +1072,7 @@ const Flint = (() => {
       }
     }
     const checked = checkProgram?.({
-      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists, noteArrays, useArray, useStart,
+      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists, noteArrays, useArray, useOptional, useStart,
       listDeclarations: new Map(lists.map(node => [node.token.value, { record: node.item.value, lifetime: 'game' }]))
     });
     const checkedTypes = checked?.types;

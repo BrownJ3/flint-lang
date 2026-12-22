@@ -164,7 +164,7 @@ func serverBinding(operation string) bool {
 	switch operation {
 	case "wait_ms", "http_get", "http_post", "http_send", "url_encode", "secret", "record_from_json", "record_to_json",
 		"new_id", "utc_now", "storage_exists", "storage_write", "storage_list",
-		"sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_params", "sqlite_bind", "sqlite_get", "sqlite_update":
+		"sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_params", "sqlite_bind", "sqlite_get", "sqlite_find", "sqlite_update":
 		return true
 	default:
 		return false
@@ -270,7 +270,22 @@ func numeric(value any) (float64, bool) {
 	}
 }
 
+// optional returns the type inside an optional type.
+func optional(kind string) (present string, ok bool) { return strings.CutSuffix(kind, "?") }
+
+// boxed says whether an optional of this type needs a box in a call. A missing value is 0, and numbers,
+// Bools, and lists can also be 0. Records, choices, and strings never are.
+func boxed(present string) bool {
+	return present == "Int" || present == "Float" || present == "Bool" || strings.HasPrefix(present, "Array[")
+}
+
 func (image *serverImage) validate(kind string, value any, path string) (any, *boundaryError) {
+	if present, ok := optional(kind); ok {
+		if value == nil {
+			return nil, nil
+		}
+		return image.validate(present, value, path)
+	}
 	switch kind {
 	case "Int":
 		if number, ok := numeric(value); ok && number == math.Trunc(number) && number >= math.MinInt32 && number <= math.MaxInt32 {
@@ -302,7 +317,7 @@ func (image *serverImage) validate(kind string, value any, path string) (any, *b
 			}
 		}
 		record, ok := value.(map[string]any)
-		if fields, exists := image.RecordTypes[kind]; exists && ok && len(record) == len(fields) {
+		if fields, exists := image.RecordTypes[kind]; exists && ok && len(record)+absent(fields, record) == len(fields) {
 			for _, field := range fields {
 				name := field.Token.Value
 				checked, err := image.validate(field.Type, record[name], path+"."+name)
@@ -313,13 +328,14 @@ func (image *serverImage) validate(kind string, value any, path string) (any, *b
 			}
 			return record, nil
 		}
-		if variants, exists := image.ChoiceTypes[kind]; exists && ok && len(record) == 2 {
+		payload, given := record["value"]
+		if variants, exists := image.ChoiceTypes[kind]; exists && given && len(record) == 2 {
 			tag, _ := record["case"].(string)
 			field, exists := variants[tag]
 			if !exists {
 				return nil, &boundaryError{path + ".case", "a case of " + kind}
 			}
-			checked, err := image.validate(field.Type, record["value"], path+".value")
+			checked, err := image.validate(field.Type, payload, path+".value")
 			if err != nil {
 				return nil, err
 			}
@@ -328,6 +344,18 @@ func (image *serverImage) validate(kind string, value any, path string) (any, *b
 		}
 	}
 	return nil, &boundaryError{path, kind}
+}
+
+// absent counts the optional fields a record leaves out. They read as none, so adding an optional field
+// keeps older data readable.
+func absent(fields []wasmParam, record map[string]any) int {
+	count := 0
+	for _, field := range fields {
+		if _, found := record[field.Token.Value]; !found && strings.HasSuffix(field.Type, "?") {
+			count++
+		}
+	}
+	return count
 }
 
 // allocate moves the end of the heap itself while there is room, because calling into the module is
@@ -354,6 +382,20 @@ func (call *serverCall) place(ctx context.Context, kind string, value any) uint6
 	image := &call.pool.program
 	if image.Layouts == nil {
 		return call.encode(kind, value)
+	}
+	if present, ok := optional(kind); ok {
+		if value == nil {
+			return 0
+		}
+		stored := call.place(ctx, present, value)
+		if !boxed(present) {
+			return stored
+		}
+		address := call.allocate(ctx, 8)
+		if !call.module.Memory().WriteUint64Le(address, stored) {
+			panic("Flint wrote outside its memory")
+		}
+		return uint64(address)
 	}
 	if element, ok := image.Arrays[kind]; ok {
 		items := value.([]any)
@@ -403,6 +445,20 @@ func (walk *valueWalk) count(size int) {
 
 // copy returns the same value when nothing is held in memory, because it is already plain data.
 func (walk *valueWalk) copy(kind string, value any, depth int) any {
+	if present, ok := optional(kind); ok {
+		if value == nil {
+			walk.count(64)
+			return nil
+		}
+		if walk.call.pool.program.Layouts != nil && boxed(present) {
+			raw, ok := walk.call.module.Memory().ReadUint64Le(uint32(value.(memoryAddress)))
+			if !ok {
+				panic("Flint read outside its memory")
+			}
+			value = walk.call.decode(present, raw)
+		}
+		return walk.copy(present, value, depth)
+	}
 	switch kind {
 	case "Int", "Float", "Bool":
 		walk.count(64)
@@ -575,6 +631,14 @@ func (call *serverCall) encode(kind string, value any) uint64 {
 	if address, ok := value.(memoryAddress); ok {
 		return uint64(address)
 	}
+	if present, ok := optional(kind); ok {
+		if value == nil {
+			return 0
+		}
+		if !boxed(present) {
+			return call.encode(present, value)
+		}
+	}
 	switch kind {
 	case "Int":
 		return api.EncodeI32(value.(int32))
@@ -598,6 +662,14 @@ func (call *serverCall) encode(kind string, value any) uint64 {
 }
 
 func (call *serverCall) decode(kind string, value uint64) any {
+	if present, ok := optional(kind); ok {
+		if uint32(value) == 0 {
+			return nil
+		}
+		if !boxed(present) {
+			return call.decode(present, value)
+		}
+	}
 	switch kind {
 	case "Int":
 		return api.DecodeI32(value)
@@ -787,6 +859,8 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 		})
 	case "length":
 		result = int32(utf8.RuneCountInString(arg(0).(string)))
+	case "some", "value":
+		result = arg(0)
 	case "new":
 		record := make(map[string]any, len(binding.Params))
 		for i, param := range binding.Params {
@@ -860,6 +934,10 @@ func (call *serverCall) external(ctx context.Context, binding wasmImport, args [
 		value, err = call.pool.backend.operate(ctx, binding.Name, args)
 	} else {
 		value, err = call.pool.storageIO(ctx, binding.Name, args)
+		if err == nil && binding.Name == "storage_list" {
+			// The template drops old fields, but it can't see inside a value that it has as none.
+			value = call.pool.program.known(binding.Result, value)
+		}
 	}
 	return call.checked(binding, value, err)
 }

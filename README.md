@@ -34,12 +34,13 @@ Save the fix and the page reloads with your saved records intact. [Try it yourse
 - **Server calls without plumbing.** Call a `server fn` from the browser. Flint checks the types on both sides and keeps the function body on the server.
 - **Typed outcomes.** A `match` must cover every outcome, and `?` returns a typed error early.
 - **Storage built in.** Save records to JSON files, or use SQLite for bound query parameters and edit-conflict detection.
+- **No surprise missing values.** Mark a type `String?` when a value may be missing, and the compiler makes you handle it.
 - **Calls to other services.** `http_get` returns a typed result you must handle, with time and size limits built in. A `together` block runs several at once.
 - **Ready for coding agents.** Every new app includes an `AGENTS.md` language reference, and `flint check --json` reports errors by line and column.
 
 ## Quickstart
 
-You need [Go 1.26 or newer](https://go.dev/dl/) and Chrome, on macOS or Linux. Windows builds too, but [hasn't been tested yet](docs/runtime.md#windows).
+You need [Go 1.26 or newer](https://go.dev/dl/) and Chrome, on macOS, Linux, or Windows. The commands here are for macOS and Linux. On Windows, [start Flint this way](docs/runtime.md#windows).
 
 ```sh
 git clone https://github.com/BrownJ3/flint-lang.git
@@ -86,7 +87,7 @@ The file holds the whole app and needs nothing else installed. [Build for anothe
 
 ## Project status
 
-Flint is an early prototype. The server has been tested on macOS and Linux, and the pages in Chrome. It has no login or session support, so don't put an app on the public internet yet.
+Flint is an early prototype. Automatic tests run on macOS, Linux, and Windows. Pages have been tried by hand only in Chrome on a Mac. It has no login or session support, so don't put an app on the public internet yet.
 
 The compiler's lexer, parser, type checker, and WebAssembly backend are written in Flint. A JavaScript compiler bootstraps them.
 

@@ -1,6 +1,13 @@
 # Plan: lists and optionals
 
-Status: steps 1 to 3 (lists) are built on the `feature/lists` branch. Steps 4 to 7 are not started. [Keeping data in WebAssembly memory](values-in-memory.md) is proposed to come before them.
+Status: steps 1 to 3 (lists) are built on the `feature/lists` branch. Steps 4 to 6 (optionals) are built on `feature/optionals`, with the docs and editor part of step 7. The rest of step 7, replacing index loops in `std/collection.fl`, `feedback`, and `issues`, is not done.
+
+Changed while building:
+
+- An optional record, choice, or string is stored as itself, with 0 for `none`. A number, `Bool`, or list can be 0 already, so an optional one goes in an 8-byte box.
+- `none` and `[]` take their type from the code around them, so the checker still compares types exactly.
+- `Record?` is what `std.json` returns, instead of a list with one record or none.
+- `array_get` refuses a list of optional values, because the result would be an optional of an optional.
 
 ## Goal
 

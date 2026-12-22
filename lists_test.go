@@ -11,11 +11,21 @@ import (
 
 // tests/lists.test.js runs the same calls on the browser runtime.
 func TestListsMatchTheBrowserRuntime(t *testing.T) {
-	t.Run("outside", func(t *testing.T) { checkLists(t, false) })
-	t.Run("memory", func(t *testing.T) { checkLists(t, true) })
+	for name, memory := range map[string]bool{"outside": false, "memory": true} {
+		t.Run(name, func(t *testing.T) {
+			workers := checkFixture(t, "lists", "sum(numbers()) == 0", memory)
+			for _, name := range []string{"out_of_range", "empty_index"} {
+				if _, err := workers.call(t.Context(), name, nil); err == nil || !strings.Contains(err.Error(), "out of bounds") {
+					t.Errorf("%s returned %v", name, err)
+				}
+			}
+		})
+	}
 }
 
-func checkLists(t *testing.T, memory bool) {
+// checkFixture runs the calls in a fixture and returns its workers for more checks.
+func checkFixture(t *testing.T, fixture, mount string, memory bool) *requestWorkers {
+	t.Helper()
 	read := func(path string) string {
 		t.Helper()
 		data, err := os.ReadFile(path)
@@ -27,8 +37,8 @@ func checkLists(t *testing.T, memory bool) {
 	vm := startEngine()
 	app, err := prepareSources(vm, appSources{
 		memory:  memory,
-		server:  read("tests/fixtures/lists.fl"),
-		browser: "fn mount() -> Bool { sum(numbers()) == 0 }\n",
+		server:  read("tests/fixtures/" + fixture + ".fl"),
+		browser: "fn mount() -> Bool { " + mount + " }\n",
 	})
 	vm.close()
 	if err != nil {
@@ -38,10 +48,10 @@ func checkLists(t *testing.T, memory bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer workers.close()
+	t.Cleanup(workers.close)
 
 	var calls [][3]json.RawMessage
-	if err := json.Unmarshal([]byte(read("tests/fixtures/lists.json")), &calls); err != nil {
+	if err := json.Unmarshal([]byte(read("tests/fixtures/"+fixture+".json")), &calls); err != nil {
 		t.Fatal(err)
 	}
 	for _, entry := range calls {
@@ -67,9 +77,5 @@ func checkLists(t *testing.T, memory bool) {
 			t.Errorf("%s took %s", name, elapsed)
 		}
 	}
-	for _, name := range []string{"out_of_range", "empty_index"} {
-		if _, err := workers.call(t.Context(), name, nil); err == nil || !strings.Contains(err.Error(), "out of bounds") {
-			t.Errorf("%s returned %v", name, err)
-		}
-	}
+	return workers
 }

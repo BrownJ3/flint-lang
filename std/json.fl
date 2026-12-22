@@ -1,3 +1,3 @@
 // import std.json[Forecast] names these forecast_from_json and forecast_to_json.
-server extern fn record_from_json(text: String) -> Array[Record]
+server extern fn record_from_json(text: String) -> Record?
 server extern fn record_to_json(value: Record) -> String

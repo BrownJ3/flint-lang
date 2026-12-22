@@ -52,7 +52,7 @@ function parserBridge(state, FlintDiagnostic) {
     field: (t, a) => ({ kind: 'field', token: t, member: token(a) }),
     if: (t, a, b, c) => ({ kind: 'if', token: t, condition: node(a), yes: node(b), no: c < 0 ? null : node(c) }),
     match: (t, a, b) => ({ kind: 'match', token: t, value: node(a), cases: node(b) }),
-    case: (t, a, b) => ({ tag: t, binding: token(a), body: node(b) }),
+    case: (t, a, b) => ({ tag: t, binding: a < 0 ? null : token(a), body: node(b) }),
     return: (t, a) => ({ kind: 'return', token: t, value: node(a) }),
     array: (t, a) => ({ kind: 'array', token: t, items: node(a) }),
     for: (t, a, b, c) => ({ kind: 'for', token: t, item: token(a), value: node(b), body: node(c) }),

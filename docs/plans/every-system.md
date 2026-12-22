@@ -45,16 +45,15 @@ Three example apps compile to exactly the same bytes as before.
 
 | System | What ran |
 | --- | --- |
-| macOS, Apple silicon | All tests |
+| macOS, Apple silicon | All tests, and the example apps in Chrome |
 | Linux, ARM | All tests except building an app, which needs Go in the container, and a built app |
-| Linux, Intel | A built app, under emulation |
-| Windows, Intel | It compiles. Nothing has run yet |
+| Linux, Intel | All tests |
+| Windows, Intel | All tests. Nobody has used it by hand yet |
 
-`.github/workflows/test.yml` runs all tests on the three systems once this is pushed.
+`.github/workflows/test.yml` runs all tests on the three systems for each pull request and each push to `main`. They first passed on all three on 2026-12-22. On Windows, the test that saves 1,000 files at once allows some saves to run out of time, because the test machine's disk is slow.
 
 ## Next
 
-1. **See Windows pass** in the automatic tests, and fix what they find.
-2. **Leave SQLite out of apps that don't use it.** It is part of every build today. It should be an add-on, and the package system should come from the same work.
-3. **Move the remaining JavaScript in the compiler into Flint.** Then goja can go too.
-4. **Include the licences of the bundled libraries** before publishing any prebuilt program.
+1. **Leave SQLite out of apps that don't use it.** It is part of every build today. It should be an add-on, and the package system should come from the same work.
+2. **Move the remaining JavaScript in the compiler into Flint.** Then goja can go too.
+3. **Include the licences of the bundled libraries** before publishing any prebuilt program.

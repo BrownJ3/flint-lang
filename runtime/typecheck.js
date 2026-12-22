@@ -52,6 +52,7 @@ function typeBridge(context, fail) {
       fail_hint: diagnostic,
       choice_hint(kind) {
         const variants = choiceTypes.get(kind);
+        if (kind.endsWith('?')) return kind + ' cases: some(value) and none.';
         return variants
           ? kind + ' cases: ' + [...variants].map(([tag, field]) => tag + ': ' + field.type).join(', ') + '.'
           : 'Found ' + kind + '.';
@@ -64,6 +65,8 @@ function typeBridge(context, fail) {
       node_annotation: handle => nodes[handle].annotation ?? '',
       note_type(kind) { context.noteArrays(kind); return true; },
       use_array(kind, operation) { context.useArray(kind, operation); return true; },
+      use_optional(kind, operation) { context.useOptional(kind, operation); return true; },
+      optional_item: kind => kind.endsWith('?') ? kind.slice(0, -1) : '',
       signature_type: name => signatures.get(name)?.result ?? '',
       signature_parameters: name => group(signatures.get(name)?.params),
       parameter_type: handle => nodes[handle].type,
@@ -73,7 +76,7 @@ function typeBridge(context, fail) {
           ? ' (' + entry.params.map(param => param.token.value + ': ' + param.type).join(', ') + ')'
           : '';
       },
-      array_element: kind => kind.startsWith('Array[') ? kind.slice(6, -1) : '',
+      array_element: kind => kind.startsWith('Array[') && kind.endsWith(']') ? kind.slice(6, -1) : '',
       literal_type(handle) {
         const literal = token(nodes[handle]);
         return literal.kind !== 'number' ? 'Bool' : literal.value.includes('.') ? 'Float' : 'Int';

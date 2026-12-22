@@ -1,0 +1,122 @@
+type Person {
+  name: String
+  nickname: String?
+  age: Int?
+}
+
+type Chain {
+  value: Int
+  next: Chain?
+}
+
+type Every {
+  whole: Int?
+  ratio: Float?
+  flag: Bool?
+  words: String?
+  numbers: Array[Int]?
+  person: Person?
+  rows: Array[Float?]
+}
+
+choice Lookup {
+  found: Person?
+  failed: String
+}
+
+server fn display(person: Person) -> String {
+  match person.nickname {
+    some(short) { short }
+    none { person.name }
+  }
+}
+
+server fn next_age(person: Person) -> Int? {
+  match person.age {
+    none { none }
+    some(age) { some(age + 1) }
+  }
+}
+
+server fn echo(all: Every) -> Every { all }
+server fn echo_whole(value: Int?) -> Int? { value }
+server fn echo_words(value: String?) -> String? { value }
+
+server fn zeros() -> Every {
+  Every(some(0), some(0.0), some(false), some(""), some([]), some(Person("", none, none)), [none, some(0.0)])
+}
+
+server fn nothing() -> Every { Every(none, none, none, none, none, none, []) }
+
+server fn or_else(value: Int?, fallback: Int) -> Int { value_or(value, fallback) }
+server fn ratio_or(value: Float?) -> Float { value_or(value, 0.5) }
+server fn words_or(value: String?) -> String { value_or(value, "none") }
+server fn list_or(value: Array[Int]?) -> Int { array_count(value_or(value, [7, 8, 9])) }
+
+server fn item(items: Array[Int], index: Int) -> Int? { array_get(items, index) }
+server fn ratio_item(items: Array[Float], index: Int) -> Float { value_or(array_get(items, index), -1.0) }
+server fn name_at(people: Array[Person], index: Int) -> String {
+  match array_get(people, index) {
+    some(person) { display(person) }
+    none { "nobody" }
+  }
+}
+
+server fn total(rows: Array[Float?]) -> Float {
+  var sum = 0.0
+  for row in rows {
+    match row {
+      some(value) { sum = sum + value }
+      none { }
+    }
+  }
+  sum
+}
+
+server fn depth(chain: Chain) -> Int {
+  match chain.next {
+    some(rest) { 1 + depth(rest) }
+    none { 1 }
+  }
+}
+
+server fn chained(size: Int) -> Chain {
+  var chain = Chain(0, none)
+  var index = 1
+  while index < size {
+    chain = Chain(index, some(chain))
+    index = index + 1
+  }
+  chain
+}
+
+server fn early(value: Int?) -> Int {
+  let number = match value {
+    some(present) { present }
+    none { return -1 }
+  }
+  number * 2
+}
+
+server fn both_return(value: Bool?) -> Int {
+  match value {
+    some(flag) { return if flag { 1 } else { 0 } }
+    none { return -1 }
+  }
+}
+
+server fn reassign(first: Bool) -> String {
+  var held: String? = none
+  if first { held = some("set") }
+  let before = value_or(held, "unset")
+  held = none
+  before + "," + value_or(held, "unset")
+}
+
+server fn branch(yes: Bool) -> Array[Int]? { if yes { some([1]) } else { none } }
+
+server fn look(name: String) -> Lookup {
+  if name == "" { failed("No name") }
+  else if name == "?" { found(none) }
+  else { found(some(Person(name, some("x"), some(-1)))) }
+}

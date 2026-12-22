@@ -31,8 +31,40 @@ fn initials(people: Array[Person]) -> Array[String] {
 - `for item in items { ... }` visits each item in order. `item` cannot be reassigned, and `return` leaves the whole function. The loop uses the list as it was when the loop began. A `for` loop has no value, so it cannot be the last expression of a function.
 - `array_append(items, item)` returns a new list. The original list does not change. Building a list this way in a loop is fast.
 - `array_count(items)` returns the length. `array_at(items, index)` returns one item, counting from zero, and stops the call with an error when the index is out of range.
+- `array_get(items, index)` returns an optional item, which is `none` when the index is out of range. It can't read a list of optional values.
 
 List values need the app runtime. Sprite code uses the fixed-size `List[Type](capacity)` instead. `for` is a reserved word, and `array_append` cannot be used as a function name.
+
+## Optional values
+
+Add `?` to a type when a value might be missing.
+
+```flint
+type Person {
+  name: String
+  nickname: String?
+}
+
+fn display(person: Person) -> String {
+  match person.nickname {
+    some(short) { short }
+    none { person.name }
+  }
+}
+
+let ada = Person("Ada", some("Countess"))
+let bob = Person("Bob", none)
+```
+
+- `some(value)` holds a value and `none` is a missing one. `none` needs a known type, from a typed local, a parameter, a field, or a function result.
+- `match` reads an optional value and must cover both `some` and `none`.
+- `value_or(optional, fallback)` returns the value, or the fallback when it is missing. Like any function call, it works out both arguments first.
+- An optional value can't be compared, added to, or passed where a plain value is needed. The compiler stops the build and says so. A plain value doesn't become optional by itself either: write `some(value)`.
+- Any type can be optional except another optional. `Array[Int?]` and `Array[Int]?` are both allowed.
+
+In JSON, `none` is `null` and `some(x)` is just `x`. A missing optional field reads as `none`, so you can add an optional field to a saved record and its old rows still load. A missing required field is still an error.
+
+`some`, `value_or`, and `array_get` cannot be used as function names, and `none` cannot be used as a local name. Optional values need the app runtime.
 
 ## Boolean conditions
 
