@@ -96,11 +96,13 @@ type callFailure struct{ error }
 func (failure callFailure) Unwrap() error { return failure.error }
 
 var (
-	errCallMemory   = errors.New("This call needs more memory than the 64 MB limit")
+	errCallMemory   = errors.New("This call needs more memory than the 256 MB limit")
 	errArrayIndex   = errors.New("Flint array index is out of bounds")
-	errCallText     = errors.New("This call holds more than the 256 MB limit for text and nested calls")
+	errCallText     = errors.New("This call holds more than the 256 MB limit for nested calls and data outside its memory")
 	errServerMemory = errors.New("the calls running now need more memory than the server allows")
-	errValueSize    = errors.New("a Flint value is too large to send or store")
+	// The call never started, so it's safe to try again.
+	errNoStartMemory = fmt.Errorf("a call could not start: %w", errServerMemory)
+	errValueSize     = errors.New("a Flint value is too large to send or store")
 )
 
 type callContextKey struct{}
@@ -197,15 +199,22 @@ func (pool *requestWorkers) invoke(ctx context.Context, name string, args []json
 		var allocator experimental.MemoryAllocator
 		memory, allocator = pool.memory.forCall()
 		setup = experimental.WithMemoryAllocator(ctx, allocator)
+		if !memory.take(pool.startSize) {
+			return rpcReply{}, errNoStartMemory
+		}
 	}
 	runtime := pool.runtimes[rand.IntN(len(pool.runtimes))]
 	instance, err := runtime.InstantiateModule(setup, runtime.wasm, moduleConfig)
 	if err != nil {
+		if memory != nil {
+			memory.Free()
+		}
 		return rpcReply{}, err
 	}
 	defer func() {
 		if memory != nil {
-			memory.release(instance.ExportedGlobal("flint:heap").Get())
+			// A loop can move the end of the heap back, so also look at how far it ever reached.
+			memory.release(max(instance.ExportedGlobal("flint:heap").Get(), instance.ExportedGlobal("flint:reached").Get()))
 		}
 		instance.Close(ctx)
 	}()
@@ -407,7 +416,33 @@ func (call *serverCall) place(ctx context.Context, kind string, value any) uint6
 	if layout, ok := image.Layouts[kind]; ok {
 		return call.write(ctx, layout, value.(map[string]any))
 	}
+	if kind == "String" {
+		return call.writeText(ctx, value.(string))
+	}
 	return call.encode(kind, value)
+}
+
+// writeText makes a string in memory: its length in bytes, the address of its text, and 0, because it has
+// no buffer to grow in.
+func (call *serverCall) writeText(ctx context.Context, text string) uint64 {
+	address, memory := call.allocate(ctx, uint64(16+len(text)+7)&^7), call.module.Memory()
+	if !memory.WriteUint32Le(address, uint32(len(text))) || !memory.WriteUint64Le(address+4, uint64(address+16)) ||
+		!memory.WriteString(address+16, text) {
+		panic("Flint wrote outside its memory")
+	}
+	return uint64(address)
+}
+
+func (call *serverCall) readText(address uint32) string {
+	memory := call.module.Memory()
+	size, ok := memory.ReadUint32Le(address)
+	start, found := memory.ReadUint32Le(address + 4)
+	text, whole := memory.Read(start, size)
+	if !ok || !found || !whole {
+		panic("Flint read outside its memory")
+	}
+	// The view changes when the memory does, so take a copy.
+	return string(text)
 }
 
 const (
@@ -679,7 +714,10 @@ func (call *serverCall) decode(kind string, value uint64) any {
 		// Only the low 32 bits hold the value. The engine can leave others in the rest.
 		return uint32(value) != 0
 	default:
-		if call.pool.program.Layouts != nil && kind != "String" {
+		if call.pool.program.Layouts != nil {
+			if kind == "String" {
+				return call.readText(uint32(value))
+			}
 			return memoryAddress(value)
 		}
 		// Only an empty list has handle 0.
@@ -916,6 +954,7 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 	}
 	if text, ok := result.(string); ok {
 		call.handle(ctx, len(text))
+		return call.place(ctx, "String", text)
 	}
 	return call.encode(binding.Result, result)
 }

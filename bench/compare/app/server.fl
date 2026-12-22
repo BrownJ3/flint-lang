@@ -77,3 +77,13 @@ server fn walk(rounds: Int) -> Int {
   }
   total
 }
+
+server fn words(rounds: Int) -> Int {
+  var total = 0
+  var i = 0
+  while i < rounds {
+    if "item " + int_text(i) == "item 7" { total = total + 1 }
+    i = i + 1
+  }
+  total
+}

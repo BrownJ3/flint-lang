@@ -76,7 +76,15 @@ extern fn scope_child(scope: Int) -> Int
 extern fn slot_lookup(scope: Int, name: String) -> Slot
 extern fn slot_bind(scope: Int, name: String, index: Int, list: Int) -> Bool
 extern fn allocate_slot(kind: String) -> Int
+extern fn maker_slots(index: Int) -> Int
+extern fn turn_slot() -> Int
+extern fn has_turns() -> Bool
 extern fn slot_types() -> Array[String]
+extern fn can_spread(scope: Int, name: String, value: Int) -> Bool
+extern fn spread_slots(scope: Int, name: String, value: Int) -> Int
+extern fn field_slot(scope: Int, name: String, member: String) -> Int
+extern fn made_case(node: Int) -> Bool
+extern fn scope_forget(scope: Int, name: String) -> Bool
 extern fn frame_list(node: Int) -> Int
 extern fn list_bind(scope: Int, name: String, list: Int) -> Bool
 extern fn list_lookup(scope: Int, name: String) -> Int
@@ -95,6 +103,13 @@ extern fn field_access(kind: String, name: String) -> Access
 extern fn optional_type(kind: String) -> Bool
 extern fn choice_variant(kind: String, name: String) -> Variant
 extern fn literal_index(node: Int) -> Int
+extern fn literal_address(node: Int) -> Int
+extern fn literal_start() -> Int
+extern fn literal_bytes() -> Int
+extern fn begin_region() -> Bool
+extern fn end_region(mark: Int) -> Bool
+extern fn note_call(index: Int) -> Bool
+extern fn note_assign(slot: Int, kind: String) -> Bool
 extern fn literal_int(node: Int) -> Int
 extern fn literal_float(node: Int) -> Float
 extern fn emitter_error(message: String) -> Bool
@@ -152,7 +167,16 @@ fn int_const(out: Int, value: Int) -> Bool {
 
 fn get(out: Int, index: Int) -> Bool { indexed(out, 32, index) }
 fn put(out: Int, index: Int) -> Bool { indexed(out, 33, index) }
-fn call(out: Int, index: Int) -> Bool { indexed(out, 16, index) }
+fn call(out: Int, index: Int) -> Bool {
+  note_call(index)
+  indexed(out, 16, index)
+}
+fn in_memory() -> Bool { heap_pages() > 0 }
+
+// The module's globals are the end of the heap, why the call stopped, the furthest the heap has reached,
+// and the steps left before the next check.
+fn read_global(out: Int, index: Int) -> Bool { indexed(out, 35, index) }
+fn write_global(out: Int, index: Int) -> Bool { indexed(out, 36, index) }
 
 // Load or store a value at a fixed distance from the address on the stack.
 fn at_offset(out: Int, opcode: Int, kind: String, offset: Int) -> Bool {
@@ -162,7 +186,10 @@ fn at_offset(out: Int, opcode: Int, kind: String, offset: Int) -> Bool {
 }
 
 fn read_value(out: Int, access: Access) -> Bool {
-  if access.index >= 0 { call(out, access.index) }
+  if access.index >= 0 {
+    let plan = builtin_info(access.index)
+    if plan.work == "new" { make(out, access.index) } else { call(out, access.index) }
+  }
   else if access.index == -2 { true }
   else { at_offset(out, if access.kind == "Float" { 43 } else { 40 }, access.kind, access.offset) }
 }
@@ -211,26 +238,112 @@ fn begin_loop(out: Int) -> Bool {
   byte(out, 64)
   byte(out, 3)
   byte(out, 64)
-  emit_check(out)
+  emit_turn(out)
 }
 
-// Count down in the third global. At zero, ask the host whether to go on, and for how many more steps.
+// Changing a global costs much more than a slot, so loops count turns in a slot and take a whole block
+// of steps from the global at once. The slot lasts for the whole function, so short loops inside other
+// loops still add up.
+fn turn_block() -> Int { 64 }
+
+// Runs only when a loop starts and after each block of turns, so the call to the host stays out of the
+// part that repeats.
+fn emit_turn(out: Int) -> Bool {
+  if check_index() < 0 { return true }
+  get(out, turn_slot())
+  byte(out, 69)
+  begin_if(out, "", false)
+  emit_check(out, turn_block())
+  int_const(out, turn_block())
+  put(out, turn_slot())
+  byte(out, 11)
+  byte(out, 3)
+  byte(out, 64)
+}
+
+// Leave the loop when the condition on the stack is true.
+fn leave_loop(out: Int) -> Bool { indexed(out, 13, if check_index() >= 0 { 2 } else { 1 }) }
+
+// Count down the steps left. When they run out, ask the host whether to go on, and for how many more.
 // Without this, a call that never ends would run past its deadline.
-fn emit_check(out: Int) -> Bool {
-  let check = check_index()
-  if check >= 0 {
-    indexed(out, 35, 2)
-    int_const(out, 1)
-    byte(out, 107)
-    indexed(out, 36, 2)
-    indexed(out, 35, 2)
-    byte(out, 69)
-    begin_if(out, "", false)
-    call(out, check)
-    indexed(out, 36, 2)
-    byte(out, 11)
+fn emit_check(out: Int, steps: Int) -> Bool {
+  if check_index() >= 0 {
+    read_global(out, 3)
+    int_const(out, steps)
+    count_down(out)
   }
   true
+}
+
+// Copying a lot of data takes as long as many steps, so count one for every 256 in the slot. Text counts
+// bytes, and lists count items.
+fn emit_copy_check(out: Int, size: Int) -> Bool {
+  if check_index() >= 0 {
+    read_global(out, 3)
+    get(out, size)
+    int_const(out, 8)
+    byte(out, 118)
+    count_down(out)
+  }
+  true
+}
+
+fn count_down(out: Int) -> Bool {
+  byte(out, 107)
+  write_global(out, 3)
+  read_global(out, 3)
+  int_const(out, 1)
+  byte(out, 72)
+  begin_if(out, "", false)
+  indexed(out, 16, check_index())
+  write_global(out, 3)
+  byte(out, 11)
+}
+
+// Values never change, so what one turn of a loop makes can outlive the turn only through a variable
+// from outside the loop. When no such variable is assigned, each turn reuses the space of the last one.
+fn finish_loop(out: Int, body: Int, mark: Int) -> Bool {
+  if in_memory() {
+    if end_region(mark) {
+      read_global(out, 0)
+      put(out, mark)
+      // The host clears everything a call wrote, so remember how far this turn reached.
+      read_global(body, 0)
+      read_global(body, 2)
+      byte(body, 75)
+      begin_if(body, "", false)
+      read_global(body, 0)
+      write_global(body, 2)
+      byte(body, 11)
+      get(body, mark)
+      write_global(body, 0)
+    }
+  }
+  end_turns(body)
+  append_buffer(out, body)
+}
+
+fn begin_turns() -> Int {
+  if in_memory() {
+    begin_region()
+    allocate_slot("Int")
+  } else { -1 }
+}
+
+fn end_turns(out: Int) -> Bool {
+  if check_index() >= 0 {
+    get(out, turn_slot())
+    int_const(out, 1)
+    byte(out, 107)
+    indexed(out, 34, turn_slot())
+    indexed(out, 13, 0)
+    indexed(out, 12, 1)
+    byte(out, 11)
+    byte(out, 11)
+    byte(out, 11)
+    return true
+  }
+  end_loop(out)
 }
 
 fn end_loop(out: Int) -> Bool {
@@ -240,12 +353,14 @@ fn end_loop(out: Int) -> Bool {
 }
 
 fn emit_while(out: Int, node: Int, scope: Int) -> Bool {
-  begin_loop(out)
-  emit_node(out, child(node, "condition"), scope, true)
-  byte(out, 69)
-  indexed(out, 13, 1)
-  emit_block(out, group(node, "body"), scope_child(scope), false)
-  end_loop(out)
+  let mark = begin_turns()
+  let turn = buffer()
+  begin_loop(turn)
+  emit_node(turn, child(node, "condition"), scope, true)
+  byte(turn, 69)
+  leave_loop(turn)
+  emit_block(turn, group(node, "body"), scope_child(scope), false)
+  finish_loop(out, turn, mark)
 }
 
 fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
@@ -259,10 +374,10 @@ fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
   get(out, slot)
   emit_count(out, list)
   byte(out, 78)
-  indexed(out, 13, 1)
+  leave_loop(out)
   emit_block(out, group(node, "body"), inside, false)
   increment_slot(out, slot)
-  end_loop(out)
+  end_turns(out)
 }
 
 // A list in memory is its length and the address of its items. The items start with how many are used
@@ -294,8 +409,8 @@ fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
   let counter = array_access("array_count", kind)
   read_value(out, counter)
   put(out, size)
-  let in_memory = counter.index < 0
-  if in_memory {
+  let direct = counter.index < 0
+  if direct {
     // The loop stays inside the list, so it can read the items without checking each position.
     get(out, items)
     at_offset(out, 40, "Int", 4)
@@ -303,21 +418,23 @@ fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
   }
   int_const(out, 0)
   put(out, cursor)
-  begin_loop(out)
-  get(out, cursor)
-  get(out, size)
-  byte(out, 78)
-  indexed(out, 13, 1)
-  get(out, items)
-  get(out, cursor)
-  if in_memory { load_item(out, array_item(kind)) }
-  else { read_value(out, array_access("array_at", kind)) }
-  put(out, element)
+  let mark = begin_turns()
+  let turn = buffer()
+  begin_loop(turn)
+  get(turn, cursor)
+  get(turn, size)
+  byte(turn, 78)
+  leave_loop(turn)
+  get(turn, items)
+  get(turn, cursor)
+  if direct { load_item(turn, array_item(kind)) }
+  else { read_value(turn, array_access("array_at", kind)) }
+  put(turn, element)
   let inside = scope_child(scope)
   slot_bind(inside, node_name(child(node, "item")), element, -1)
-  emit_block(out, group(node, "body"), inside, false)
-  increment_slot(out, cursor)
-  end_loop(out)
+  emit_block(turn, group(node, "body"), inside, false)
+  increment_slot(turn, cursor)
+  finish_loop(out, turn, mark)
 }
 
 // The value 0 is the empty list.
@@ -351,7 +468,10 @@ fn emit_store(out: Int, column: Column) -> Bool {
 fn emit_field(out: Int, node: Int, scope: Int) -> Bool {
   let slot = slot_lookup(scope, node_name(node))
   let name = node_name(child(node, "member"))
-  if slot.list < 0 {
+  let part = field_slot(scope, node_name(node), name)
+  if part >= 0 {
+    get(out, part)
+  } else if slot.list < 0 {
     get(out, slot.index)
     read_value(out, field_access(slot_kind(scope, node_name(node)), name))
   } else {
@@ -437,6 +557,11 @@ fn emit_binary(out: Int, node: Int, scope: Int) -> Bool {
     let kind = node_type(left)
     emit_node(out, right, scope, true)
     if kind == "String" and op == "+" { call(out, intrinsic_index("concat")) }
+    else if kind == "String" and in_memory() {
+      call(out, intrinsic_index("equal"))
+      if op == "!=" { byte(out, 69) }
+      true
+    }
     else { byte(out, binary_opcode(op, kind == "Float")) }
   }
 }
@@ -500,7 +625,27 @@ fn emit_call(out: Int, node: Int, scope: Int) -> Bool {
     read_value(out, array_access(name, first))
   } else if name == "some" and optional_type(node_type(node)) {
     read_value(out, optional_access(name, node_type(node)))
-  } else { call(out, function_index(name)) }
+  } else {
+    let target = function_index(name)
+    let plan = builtin_info(target)
+    if plan.work == "new" { make(out, target) } else { call(out, target) }
+  }
+}
+
+// Make a record, choice, or box from the values on the stack, right here. Programs make these often, and
+// calling a function costs more than the work.
+fn make(out: Int, index: Int) -> Bool {
+  note_call(index)
+  let info = function_info(index)
+  // One slot for each value, in order, then one for the new value's address.
+  let first = maker_slots(index)
+  let result = first + array_count(info.params)
+  var param = result
+  while param > first {
+    param = param - 1
+    put(out, param)
+  }
+  store_new(out, index, first, result)
 }
 
 fn emit_if(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
@@ -546,9 +691,67 @@ fn emit_optional_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bo
   true
 }
 
+// Put a new record's fields in slots when nothing needs the record itself. The values are all worked out
+// before any slot changes, because they may read the fields being replaced.
+fn emit_spread(out: Int, name: String, value: Int, scope: Int, inside: Int) -> Bool {
+  if can_spread(inside, name, value) == false { return false }
+  let known = slot_lookup(inside, name)
+  let info = function_info(function_index(node_name(value)))
+  let params = info.params
+  let args = group(value, "args")
+  var index = 0
+  while index < count(args) {
+    emit_node(out, item(args, index), scope, true)
+    index = index + 1
+  }
+  let first = spread_slots(inside, name, value)
+  while index > 0 {
+    index = index - 1
+    if known.index >= 0 { note_assign(first + index, array_at(params, index)) }
+    put(out, first + index)
+  }
+  true
+}
+
+// Make the record after all, for a block that ends by assigning it.
+fn gather(out: Int, name: String, value: Int, scope: Int) -> Bool {
+  let first = spread_slots(scope, name, value)
+  let args = group(value, "args")
+  var index = 0
+  while index < count(args) {
+    get(out, first + index)
+    index = index + 1
+  }
+  make(out, function_index(node_name(value)))
+}
+
+// A match on a choice made right there has only one case that can run, and needs no choice.
+fn emit_made_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
+  let subject = child(node, "value")
+  let value = item(group(subject, "args"), 0)
+  let cases = group(node, "cases")
+  var index = 0
+  while node_name(child(item(cases, index), "tag")) != node_name(subject) { index = index + 1 }
+  let arm = item(cases, index)
+  let name = node_name(child(arm, "binding"))
+  let inside = scope_child(scope)
+  scope_forget(inside, name)
+  if emit_spread(out, name, value, scope, inside) == false {
+    let variant = choice_variant(node_type(subject), node_name(subject))
+    let payload = allocate_slot(variant.kind)
+    emit_node(out, value, scope, true)
+    put(out, payload)
+    slot_bind(inside, name, payload, -1)
+  }
+  emit_block(out, group(arm, "body"), inside, wants_value)
+  if node_type(node) == "!return" { byte(out, 0) }
+  true
+}
+
 fn emit_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   let subject = child(node, "value")
   if optional_type(node_type(subject)) { return emit_optional_match(out, node, scope, wants_value) }
+  if made_case(subject) { return emit_made_match(out, node, scope, wants_value) }
   emit_node(out, subject, scope, true)
   let tag_slot = allocate_slot("Int")
   put(out, tag_slot)
@@ -587,6 +790,10 @@ fn emit_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
 fn emit_assign(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   let value = child(node, "value")
   let name = node_name(node)
+  if emit_spread(out, name, value, scope, scope) {
+    if wants_value { gather(out, name, value, scope) }
+    return true
+  }
   emit_node(out, value, scope, true)
   if node_type(value) == "!return" {
     true
@@ -597,7 +804,7 @@ fn emit_assign(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
       let kind = node_type(value)
       index = allocate_slot(kind)
       slot_bind(scope, name, index, -1)
-    }
+    } else { note_assign(index, node_type(value)) }
     if wants_value { indexed(out, 34, index) } else { put(out, index) }
   }
 }
@@ -639,8 +846,11 @@ fn emit_propagation(out: Int, node: Int, scope: Int) -> Bool {
 fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
   let kind = node_kind(node)
   if kind == "string" {
-    int_const(out, literal_index(node))
-    call(out, intrinsic_index("literal"))
+    if in_memory() { int_const(out, literal_address(node)) }
+    else {
+      int_const(out, literal_index(node))
+      call(out, intrinsic_index("literal"))
+    }
   } else if kind == "literal" {
     if node_type(node) == "Float" {
       byte(out, 68)
@@ -724,9 +934,16 @@ fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
 
 fn function_body(index: Int, info: FunctionInfo) -> Int {
   let scope = scope_reset(index)
+  let work = buffer()
+  emit_block(work, info.body, scope, info.result != "")
   let code = buffer()
-  emit_check(code)
-  emit_block(code, info.body, scope, info.result != "")
+  // A function with loops pays for its first block of turns when it starts.
+  if has_turns() {
+    emit_check(code, turn_block())
+    int_const(code, turn_block())
+    put(code, turn_slot())
+  } else { emit_check(code, 1) }
+  append_buffer(code, work)
   if info.result == "" {
     var cursor = 0
     while cursor < count(info.body) {
@@ -867,6 +1084,7 @@ fn append_body(kind: String) -> Int {
   byte(body, 70)
   byte(body, 114)
   begin_if(body, "", false)
+  emit_copy_check(body, size)
   larger_size(body, size)
   int_const(body, item_size(kind))
   byte(body, 108)
@@ -886,10 +1104,7 @@ fn append_body(kind: String) -> Int {
   get(body, size)
   int_const(body, item_size(kind))
   byte(body, 108)
-  byte(body, 252)
-  byte(body, 10)
-  byte(body, 0)
-  byte(body, 0)
+  copy_bytes(body)
   get(body, larger)
   put(body, items)
   byte(body, 11)
@@ -918,6 +1133,334 @@ fn append_body(kind: String) -> Int {
   body
 }
 
+// Copy bytes, given the new place, the old place, and how many.
+fn copy_bytes(out: Int) -> Bool {
+  byte(out, 252)
+  byte(out, 10)
+  byte(out, 0)
+  byte(out, 0)
+}
+
+fn load_part(out: Int, slot: Int, offset: Int) -> Bool {
+  get(out, slot)
+  at_offset(out, 40, "Int", offset)
+}
+
+fn add_const(out: Int, value: Int) -> Bool {
+  int_const(out, value)
+  byte(out, 106)
+}
+
+// Take the number of bytes on the stack, rounded up to a multiple of 8.
+fn allocate_bytes(out: Int, slot: Int) -> Bool {
+  add_const(out, 7)
+  int_const(out, -8)
+  byte(out, 113)
+  call(out, intrinsic_index("allocate"))
+  put(out, slot)
+}
+
+// A string is its length in bytes, the address of its text, and the address of the buffer that text can
+// grow in, or 0. A buffer is where its text ends now and where its room ends.
+fn store_string(out: Int, slot: Int, size: Int, buffer: Int) -> Bool {
+  get(out, slot)
+  get(out, size)
+  store_kind(out, "Int", 0)
+  get(out, slot)
+  if buffer < 0 { int_const(out, 0) } else { get(out, buffer) }
+  store_kind(out, "Int", 8)
+}
+
+// Join two strings. A short result is copied. A long one gets a buffer, so building a long text piece by
+// piece adds to the end instead of copying it all each time. Only the string that reaches the end of the
+// buffer may add there, and every string keeps its own length, so older strings never change.
+fn concat_body() -> Int {
+  let left = 0
+  let right = 1
+  let first = 2
+  let second = 3
+  let size = 4
+  let buffered = 5
+  let result = 6
+  let place = 7
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 6)
+  byte(body, 127)
+  load_part(body, left, 0)
+  put(body, first)
+  load_part(body, right, 0)
+  put(body, second)
+  get(body, second)
+  byte(body, 69)
+  begin_if(body, "", false)
+  get(body, left)
+  byte(body, 15)
+  byte(body, 11)
+  get(body, first)
+  byte(body, 69)
+  begin_if(body, "", false)
+  get(body, right)
+  byte(body, 15)
+  byte(body, 11)
+  get(body, first)
+  get(body, second)
+  byte(body, 106)
+  put(body, size)
+  load_part(body, left, 8)
+  put(body, buffered)
+
+  get(body, buffered)
+  begin_if(body, "Bool", true)
+  load_part(body, left, 4)
+  get(body, first)
+  byte(body, 106)
+  load_part(body, buffered, 0)
+  byte(body, 70)
+  load_part(body, buffered, 4)
+  load_part(body, buffered, 0)
+  byte(body, 107)
+  get(body, second)
+  byte(body, 79)
+  byte(body, 113)
+  byte(body, 5)
+  int_const(body, 0)
+  byte(body, 11)
+  begin_if(body, "", false)
+  emit_copy_check(body, second)
+  int_const(body, 16)
+  call(body, intrinsic_index("allocate"))
+  put(body, result)
+  load_part(body, buffered, 0)
+  load_part(body, right, 4)
+  get(body, second)
+  copy_bytes(body)
+  get(body, buffered)
+  load_part(body, buffered, 0)
+  get(body, second)
+  byte(body, 106)
+  store_kind(body, "Int", 0)
+  store_string(body, result, size, buffered)
+  get(body, result)
+  load_part(body, left, 4)
+  store_kind(body, "Int", 4)
+  get(body, result)
+  byte(body, 15)
+  byte(body, 11)
+
+  emit_copy_check(body, size)
+  get(body, size)
+  int_const(body, 256)
+  byte(body, 73)
+  begin_if(body, "", false)
+  get(body, size)
+  add_const(body, 16)
+  allocate_bytes(body, result)
+  get(body, result)
+  add_const(body, 16)
+  put(body, place)
+  store_string(body, result, size, -1)
+  byte(body, 5)
+  // The first long join is an exact fit. A text that keeps growing gets half as much again to spare.
+  get(body, size)
+  get(body, size)
+  int_const(body, 1)
+  byte(body, 118)
+  int_const(body, 0)
+  get(body, buffered)
+  byte(body, 27)
+  byte(body, 106)
+  put(body, place)
+  get(body, place)
+  add_const(body, 24)
+  allocate_bytes(body, result)
+  get(body, result)
+  add_const(body, 16)
+  put(body, buffered)
+  get(body, buffered)
+  get(body, result)
+  add_const(body, 24)
+  get(body, place)
+  byte(body, 106)
+  store_kind(body, "Int", 4)
+  get(body, result)
+  add_const(body, 24)
+  put(body, place)
+  get(body, buffered)
+  get(body, place)
+  get(body, size)
+  byte(body, 106)
+  store_kind(body, "Int", 0)
+  store_string(body, result, size, buffered)
+  byte(body, 11)
+
+  get(body, result)
+  get(body, place)
+  store_kind(body, "Int", 4)
+  get(body, place)
+  load_part(body, left, 4)
+  get(body, first)
+  copy_bytes(body)
+  get(body, place)
+  get(body, first)
+  byte(body, 106)
+  load_part(body, right, 4)
+  get(body, second)
+  copy_bytes(body)
+  get(body, result)
+  byte(body, 11)
+  body
+}
+
+fn return_const(out: Int, value: Int) -> Bool {
+  int_const(out, value)
+  byte(out, 15)
+}
+
+fn advance(out: Int, slot: Int, by: Int) -> Bool {
+  get(out, slot)
+  add_const(out, by)
+  put(out, slot)
+}
+
+// Compare two strings, 8 bytes at a time and then one at a time.
+fn equal_body() -> Int {
+  let left = 0
+  let right = 1
+  let size = 2
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 1)
+  byte(body, 127)
+  get(body, left)
+  get(body, right)
+  byte(body, 70)
+  begin_if(body, "", false)
+  return_const(body, 1)
+  byte(body, 11)
+  load_part(body, left, 0)
+  put(body, size)
+  get(body, size)
+  load_part(body, right, 0)
+  byte(body, 71)
+  begin_if(body, "", false)
+  return_const(body, 0)
+  byte(body, 11)
+  emit_copy_check(body, size)
+  load_part(body, left, 4)
+  put(body, left)
+  load_part(body, right, 4)
+  put(body, right)
+  compare_steps(body, 8)
+  compare_steps(body, 1)
+  int_const(body, 1)
+  byte(body, 11)
+  body
+}
+
+fn compare_steps(out: Int, width: Int) -> Bool {
+  let left = 0
+  let right = 1
+  let size = 2
+  byte(out, 2)
+  byte(out, 64)
+  byte(out, 3)
+  byte(out, 64)
+  get(out, size)
+  int_const(out, width)
+  byte(out, 73)
+  indexed(out, 13, 1)
+  get(out, left)
+  load_bytes(out, width)
+  get(out, right)
+  load_bytes(out, width)
+  byte(out, if width == 8 { 82 } else { 71 })
+  begin_if(out, "", false)
+  return_const(out, 0)
+  byte(out, 11)
+  advance(out, left, width)
+  advance(out, right, width)
+  advance(out, size, 0 - width)
+  end_loop(out)
+}
+
+fn load_bytes(out: Int, width: Int) -> Bool {
+  byte(out, if width == 8 { 41 } else { 45 })
+  byte(out, 0)
+  byte(out, 0)
+}
+
+// Write the digits backwards from the end of a 32-byte string, which leaves room for the longest Int.
+fn int_text_body() -> Int {
+  let number = 0
+  let result = 1
+  let cursor = 2
+  let rest = 3
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 3)
+  byte(body, 127)
+  int_const(body, 32)
+  call(body, intrinsic_index("allocate"))
+  put(body, result)
+  get(body, result)
+  add_const(body, 32)
+  put(body, cursor)
+  // Dividing without a sign also handles the smallest Int, which has no positive form.
+  int_const(body, 0)
+  get(body, number)
+  byte(body, 107)
+  get(body, number)
+  get(body, number)
+  int_const(body, 0)
+  byte(body, 72)
+  byte(body, 27)
+  put(body, rest)
+  byte(body, 3)
+  byte(body, 64)
+  advance(body, cursor, -1)
+  get(body, cursor)
+  get(body, rest)
+  int_const(body, 10)
+  byte(body, 112)
+  add_const(body, 48)
+  store_byte(body)
+  get(body, rest)
+  int_const(body, 10)
+  byte(body, 110)
+  put(body, rest)
+  get(body, rest)
+  indexed(body, 13, 0)
+  byte(body, 11)
+  get(body, number)
+  int_const(body, 0)
+  byte(body, 72)
+  begin_if(body, "", false)
+  advance(body, cursor, -1)
+  get(body, cursor)
+  int_const(body, 45)
+  store_byte(body)
+  byte(body, 11)
+  get(body, result)
+  get(body, cursor)
+  store_kind(body, "Int", 4)
+  get(body, result)
+  add_const(body, 32)
+  get(body, cursor)
+  byte(body, 107)
+  put(body, rest)
+  store_string(body, result, rest, -1)
+  get(body, result)
+  byte(body, 11)
+  body
+}
+
+fn store_byte(out: Int) -> Bool {
+  byte(out, 58)
+  byte(out, 0)
+  byte(out, 0)
+}
+
 // Room for twice as many items, plus 4.
 fn larger_size(out: Int, size: Int) -> Bool {
   get(out, size)
@@ -932,6 +1475,9 @@ fn builtin_body(index: Int, info: FunctionInfo) -> Int {
   if plan.work == "allocate" { allocate_body() }
   else if plan.work == "at" { item_body(info.result) }
   else if plan.work == "append" { append_body(array_at(info.params, 1)) }
+  else if plan.work == "concat" { concat_body() }
+  else if plan.work == "equal" { equal_body() }
+  else if plan.work == "int_text" { int_text_body() }
   else { constructor_body(index, info) }
 }
 
@@ -959,29 +1505,35 @@ fn allocate_inline(out: Int, size: Int, slot: Int) -> Bool {
 }
 
 fn constructor_body(index: Int, info: FunctionInfo) -> Int {
-  let plan = builtin_info(index)
-  let params = info.params
-  let value = array_count(params)
+  let value = array_count(info.params)
   let body = buffer()
   byte(body, 1)
   byte(body, 1)
   byte(body, 127)
-  allocate_inline(body, plan.size, value)
-  if plan.tag >= 0 {
-    get(body, value)
-    int_const(body, plan.tag)
-    store_kind(body, "Int", 0)
-  }
-  var param = 0
-  while param < value {
-    get(body, value)
-    get(body, param)
-    store_kind(body, array_at(params, param), builtin_offset(index, param))
-    param = param + 1
-  }
-  get(body, value)
+  store_new(body, index, 0, value)
   byte(body, 11)
   body
+}
+
+// Take space for a record, choice, or box, fill it from the slots that start at first, and leave its address on the stack.
+fn store_new(out: Int, index: Int, first: Int, result: Int) -> Bool {
+  let plan = builtin_info(index)
+  let info = function_info(index)
+  let params = info.params
+  allocate_inline(out, plan.size, result)
+  if plan.tag >= 0 {
+    get(out, result)
+    int_const(out, plan.tag)
+    store_kind(out, "Int", 0)
+  }
+  var param = 0
+  while param < array_count(params) {
+    get(out, result)
+    get(out, first + param)
+    store_kind(out, array_at(params, param), builtin_offset(index, param))
+    param = param + 1
+  }
+  get(out, result)
 }
 
 fn export_item(out: Int, name: String, kind: Int, index: Int) -> Bool {
@@ -1053,6 +1605,17 @@ fn emit_module() -> Int {
   }
   section(module, 3, functions)
 
+  // Writing the code finds every string literal, and the heap starts after them.
+  let first = imports + builtin_count()
+  let code = buffer()
+  unsigned(code, defined)
+  index = imports
+  while index < total {
+    if index < first { sized(code, builtin_body(index, function_info(index))) }
+    else { sized(code, function_body(index, function_info(index))) }
+    index = index + 1
+  }
+
   let size = memory_size()
   let heap = heap_start()
   if size > 0 or heap > 0 {
@@ -1066,10 +1629,14 @@ fn emit_module() -> Int {
   if heap > 0 {
     let globals = buffer()
     let checked = check_index() >= 0
-    byte(globals, if checked { 3 } else { 2 })
+    byte(globals, if checked { 4 } else { 3 })
     byte(globals, 127)
     byte(globals, 1)
     int_const(globals, heap)
+    byte(globals, 11)
+    byte(globals, 127)
+    byte(globals, 1)
+    int_const(globals, 0)
     byte(globals, 11)
     byte(globals, 127)
     byte(globals, 1)
@@ -1085,9 +1652,8 @@ fn emit_module() -> Int {
   }
 
   let exports = buffer()
-  let first = imports + builtin_count()
   let extra = if size > 0 { 1 } else { 0 }
-  let internal = if heap > 0 { 4 } else { 0 }
+  let internal = if heap > 0 { 5 } else { 0 }
   unsigned(exports, total - first + extra + internal)
   // A colon cannot appear in a Flint name, so these never clash with a function.
   if heap > 0 {
@@ -1095,6 +1661,7 @@ fn emit_module() -> Int {
     export_item(exports, "flint:allocate", 0, intrinsic_index("allocate"))
     export_item(exports, "flint:heap", 3, 0)
     export_item(exports, "flint:failure", 3, 1)
+    export_item(exports, "flint:reached", 3, 2)
   }
   index = first
   while index < total {
@@ -1111,14 +1678,16 @@ fn emit_module() -> Int {
   }
   section(module, 7, exports)
 
-  let code = buffer()
-  unsigned(code, defined)
-  index = imports
-  while index < total {
-    if index < first { sized(code, builtin_body(index, function_info(index))) }
-    else { sized(code, function_body(index, function_info(index))) }
-    index = index + 1
-  }
   section(module, 10, code)
+  let literals = literal_bytes()
+  if buffer_size(literals) > 0 {
+    let data = buffer()
+    byte(data, 1)
+    byte(data, 0)
+    int_const(data, literal_start())
+    byte(data, 11)
+    sized(data, literals)
+    section(module, 11, data)
+  }
   module
 }

@@ -3,7 +3,8 @@
 // The Go engine has ECMAScript and WebAssembly without the browser's TextEncoder.
 class TextEncoder {
   encode(text) {
-    const encoded = encodeURIComponent(text);
+    // Half of a surrogate pair isn't a character, so it becomes the standard replacement.
+    const encoded = encodeURIComponent(Array.from(text, part => part.length === 1 && part >= '\uD800' && part <= '\uDFFF' ? '\uFFFD' : part).join(''));
     const bytes = [];
     for (let i = 0; i < encoded.length; i++) {
       if (encoded[i] === '%') {

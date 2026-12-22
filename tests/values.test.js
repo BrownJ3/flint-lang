@@ -89,11 +89,12 @@ fn chain(size: Int) -> Int {
   }
   total
 }
+fn next(row: Row, index: Int) -> Row { Row(index, row.ratio) }
 fn fill(rows: Int) -> Int {
   var index = 0
   var row = Row(0, 0.0)
   while index < rows {
-    row = Row(index, 0.5)
+    row = next(row, index)
     index = index + 1
   }
   row.number
@@ -202,14 +203,14 @@ test('a bad list position stops the call with the same error on both paths', () 
 test('a list past the limit fails clearly, and the next call works', () => {
   const app = inMemory(listWork);
   assert.equal(app.run('numbers', 1500000), 1500000);
-  assert.throws(() => app.run('numbers', 20000000), /needs more memory than the 64 MB limit/);
+  assert.throws(() => app.run('numbers', 20000000), /needs more memory than the 256 MB limit/);
   assert.equal(app.run('numbers', 3), 3);
 });
 
 test('a call that needs more than the limit fails clearly, and the next call works', () => {
   const app = inMemory(growth);
-  assert.equal(app.run('fill', 4000000), 3999999);
-  assert.throws(() => app.run('fill', 5000000), /needs more memory than the 64 MB limit/);
+  assert.equal(app.run('fill', 15000000), 14999999);
+  assert.throws(() => app.run('fill', 20000000), /needs more memory than the 256 MB limit/);
   assert.equal(app.run('chain', 10), 10);
 });
 
@@ -276,4 +277,267 @@ fn run(value: Int) -> Pair {
   waiting[1]();
   waiting[0]();
   assert.deepEqual(await Promise.all(results), [{ left: 11, right: 4 }, { left: 22, right: 4 }]);
+});
+
+const textWork = `type Pair { a: String
+  b: String }
+fn same(left: String, right: String) -> Bool { left == right }
+fn differ(left: String, right: String) -> Bool { left != right }
+fn join(left: String, right: String) -> String { left + right }
+fn number(value: Int) -> String { int_text(value) }
+fn tidy(value: String) -> String { trim(value) }
+fn size(value: String) -> Int { length(value) }
+fn literals() -> Array[String] { ["", "plain", "Zoë 🙂", "line\\nbreak", "plain"] }
+fn grow(rounds: Int, piece: String) -> String {
+  var text = ""
+  var i = 0
+  while i < rounds {
+    text = text + piece
+    i = i + 1
+  }
+  text
+}
+fn shared(start: String) -> Array[String] {
+  let base = start + start
+  let first = base + "1"
+  let second = base + "2"
+  let longer = first + "3"
+  [base, first, second, longer, first + "4", base]
+}`;
+
+test('text in memory gives the same results as text outside it', () => {
+  const texts = ['', 'a', '1234567', '12345678', '123456789', '12345678901234567', 'Zoë 🙂', '\ufeffmark', 'a\u0000b', '\u00a0 \u2003 wide \u3000\ufeff', '\u0085x', 'x'.repeat(255), 'x'.repeat(256), 'é'.repeat(5000)];
+  const outside = hosted.load(textWork, compiler);
+  for (const start of [8, 65536 - 40, 65536 - 16]) {
+    const app = hosted.load(textWork, compiler, {}, { memory: { start } });
+    for (const left of texts) {
+      for (const name of ['tidy', 'size']) assert.equal(app.run(name, left), outside.run(name, left), name);
+      for (const right of texts) {
+        assert.equal(app.run('same', left, right), left === right);
+        assert.equal(app.run('differ', left, right), left !== right);
+        assert.equal(app.run('join', left, right), left + right);
+      }
+    }
+    // Change one byte at each place, so every step of the comparison has to notice.
+    const long = 'abcdefghijklmnopqrstuvwxyz';
+    for (let i = 0; i < long.length; i++) assert.equal(app.run('same', long, long.slice(0, i) + '!' + long.slice(i + 1)), false);
+    for (const value of [0, 1, -1, 9, 10, -10, 1234567890, 2147483647, -2147483648]) assert.equal(app.run('number', value), String(value));
+    assert.deepEqual(app.run('literals'), ['', 'plain', 'Zoë 🙂', 'line\nbreak', 'plain']);
+  }
+});
+
+test('adding to a long text never changes an older one', () => {
+  const app = inMemory(textWork);
+  for (const start of ['', 'x', 'y'.repeat(127), 'y'.repeat(128), 'é'.repeat(4000)]) {
+    const base = start + start;
+    assert.deepEqual(app.run('shared', start), [base, base + '1', base + '2', base + '13', base + '14', base]);
+  }
+  assert.equal(app.run('grow', 100000, 'piece '), 'piece '.repeat(100000));
+});
+
+test('many string literals fill more than a page', () => {
+  const words = Array.from({ length: 700 }, (_, i) => 'word ' + i + ' ' + 'z'.repeat(100));
+  const app = inMemory('fn all() -> Array[String] { [' + words.map(word => JSON.stringify(word)).join(', ') + '] }');
+  assert.deepEqual(app.run('all'), words);
+});
+
+const reuse = `type Point { x: Int
+  y: Int }
+choice Found { hit: Point
+  miss: String }
+fn small(rounds: Int) -> Int {
+  var total = 0
+  var i = 0
+  while i < rounds {
+    let point = Point(i, 1)
+    let words = "round " + int_text(point.x)
+    if words == "round 7" { total = total + point.y }
+    i = i + 1
+  }
+  total
+}
+fn keep_last(rounds: Int) -> Array[Point] {
+  var last = [Point(0, 0)]
+  var i = 0
+  while i < rounds {
+    for step in [1, 2, 3] {
+      let next = Point(i, step)
+      if step == 2 { last = [next] }
+    }
+    i = i + 1
+  }
+  last
+}
+fn leave(stop: Int) -> Found {
+  var i = 0
+  while i < 100 {
+    let point = Point(i, i * 2)
+    for other in [Point(1, 1), Point(2, 2)] {
+      if point.x + other.x == stop { return hit(Point(point.x, other.y)) }
+    }
+    i = i + 1
+  }
+  miss("none")
+}
+fn discard(size: Int) -> Array[Point] {
+  var items: Array[Point] = []
+  var i = 0
+  while i < size {
+    items = array_append(items, Point(i, i))
+    i = i + 1
+  }
+  for turn in [1, 2, 3] {
+    let longer = array_append(items, Point(-1, -1))
+    if array_count(longer) != size + 1 { return [] }
+  }
+  items = array_append(items, Point(7, 7))
+  for turn in [1, 2, 3] { let other = [Point(9, 9), Point(9, 9), Point(9, 9)] }
+  items
+}
+fn text_discard(start: String) -> String {
+  var text = start + "a"
+  text = text + "b"
+  for turn in [1, 2, 3] { let longer = text + "lost" }
+  text = text + "c"
+  for turn in [1, 2, 3] { let other = "over " + int_text(turn) }
+  text
+}
+fn optional_last(rounds: Int) -> Point? {
+  var last: Point? = none
+  var i = 0
+  while i < rounds {
+    let made = Point(i, 0)
+    match last { some(point) { last = some(Point(point.x + made.x, 1)) } none { last = some(made) } }
+    i = i + 1
+  }
+  last
+}`;
+
+test('a loop reuses space without losing anything it keeps', () => {
+  const outside = hosted.load(reuse, compiler);
+  for (const start of [8, 65536 - 72, 65536 - 24]) {
+    const app = hosted.load(reuse, compiler, {}, { memory: { start } });
+    for (const [name, ...args] of [['small', 20], ['keep_last', 1], ['keep_last', 50], ['leave', 3], ['leave', 60], ['leave', 500], ['discard', 0],
+      ['discard', 3], ['discard', 4], ['discard', 5], ['discard', 100], ['text_discard', 'q'], ['text_discard', 'q'.repeat(300)], ['optional_last', 0], ['optional_last', 9]]) {
+      assert.deepEqual(app.run(name, ...args), outside.run(name, ...args), name + '(' + args + ')');
+    }
+  }
+  // Without reuse this needs more than the limit.
+  assert.equal(inMemory(reuse).run('small', 10000000), 1);
+});
+
+test('a function that builds thousands of records still loads', () => {
+  const rows = Array.from({ length: 11000 }, (_, i) => `  total = total + first(Row(${i}, 1, 2, 3, Cell(${i}, some(Cell(1, none)))))`).join('\n');
+  const program = inMemory(`type Cell { value: Int
+  next: Cell? }
+type Row { a: Int
+  b: Int
+  c: Int
+  d: Int
+  cell: Cell }
+fn first(row: Row) -> Int { row.a }
+fn build() -> Int {
+  var total = 0
+${rows}
+  total
+}
+`);
+  assert.equal(program.run('build'), 11000 * 10999 / 2);
+});
+
+const parts = `type Point { x: Int
+  y: Int }
+type Named { name: String
+  at: Point
+  size: Float }
+choice Move { to: Point
+  by: Int
+  named: Named }
+fn swap(turns: Int) -> Int {
+  var p = Point(1, 2)
+  var i = 0
+  while i < turns {
+    p = Point(p.y, p.x + p.y)
+    i = i + 1
+  }
+  p.x * 1000 + p.y
+}
+fn grow(turns: Int) -> String {
+  var n = Named("", Point(0, 0), 0.5)
+  var i = 0
+  while i < turns {
+    n = Named(n.name + int_text(i), Point(i, 3), n.size + 1.0)
+    let spare = "spare " + int_text(i)
+    i = i + 1
+  }
+  let at = n.at
+  n.name + ":" + int_text(at.x)
+}
+fn chosen(x: Int) -> Int {
+  let point = Point(x, 7)
+  match to(Point(point.y, point.x)) {
+    by(n) { 0 - n }
+    to(place) { place.x * 100 + place.y }
+    named(n) { array_count([n]) }
+  }
+}
+fn kept(x: Int) -> Point {
+  match to(Point(x, 1)) {
+    to(point) { point }
+    by(n) { Point(n, n) }
+    named(n) { n.at }
+  }
+}
+fn early(x: Int) -> Int {
+  match by(x + 1) {
+    by(n) { return n }
+    to(point) { return point.x }
+    named(n) { return 0 }
+  }
+}
+fn last(flag: Bool) -> Point {
+  var p = Point(1, 2)
+  if flag { p = Point(p.y, p.x) } else { p = Point(8, 9) }
+}
+type Tag { text: String
+  number: Int
+  extra: Float }
+fn reused(x: Int, y: Int) -> Int {
+  let p = Point(if x > 0 { let p = Tag("abc", 42, 0.5)
+    p.number } else { y }, 7)
+  p.x * 10 + p.y
+}
+fn reused_text(x: Int) -> String {
+  let p = Named(if x > 0 { let p = Tag("right", 42, 0.5)
+    p.text } else { "no" }, Point(1, 2), 0.5)
+  p.name
+}
+fn count(x: Int) -> Int { x + 1 }
+fn once(x: Int) -> Int {
+  let p = Point(count(x), 5)
+  p.x + p.x
+}`;
+
+test('a record that never leaves its function gives the same answers without being made', () => {
+  const calls = [['swap', 0], ['swap', 9], ['grow', 0], ['grow', 40], ['chosen', 3], ['kept', 4], ['early', 5], ['last', true], ['last', false], ['reused', 1, 77], ['reused', 0, 77], ['reused_text', 1], ['once', 6]];
+  const outside = hosted.load(parts, compiler, {}, {});
+  const app = inMemory(parts);
+  for (const [name, ...args] of calls) assert.deepEqual(app.run(name, ...args), outside.run(name, ...args), name);
+  assert.equal(app.run('swap', 9), 89144);
+  assert.equal(app.run('chosen', 3), 703);
+});
+
+test('a loop that only reads the fields of its records needs no memory', () => {
+  const app = inMemory(`type Point { x: Int
+  y: Int }
+fn far(turns: Int) -> Int {
+  var p = Point(0, 0)
+  var i = 0
+  while i < turns {
+    p = Point(p.x + 1, i)
+    i = i + 1
+  }
+  p.x
+}`);
+  assert.equal(app.run('far', 100000000), 100000000);
 });

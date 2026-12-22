@@ -148,5 +148,6 @@ func (pool *requestWorkers) guarded(ctx context.Context, call batchCall) (reply 
 			reply, err = rpcReply{}, fmt.Errorf("Flint call panicked: %v\n%s", problem, debug.Stack())
 		}
 	}()
+	// A call with no memory to start fails the batch, not as busy, because others in it may have saved data.
 	return pool.invoke(ctx, call.route, call.args)
 }

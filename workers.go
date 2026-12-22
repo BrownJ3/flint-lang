@@ -43,6 +43,8 @@ type requestWorkers struct {
 	services *serviceClient
 	// memory reuses cleared buffers when values live in WebAssembly memory.
 	memory memoryPool
+	// startSize is the memory each call starts with. Literal text can take it past one page.
+	startSize uint64
 }
 
 func startRequestWorkers(backend *storage, image json.RawMessage, count int) (*requestWorkers, error) {
@@ -77,6 +79,9 @@ func startRequestWorkers(backend *storage, image json.RawMessage, count int) (*r
 			return nil, err
 		}
 		pool.runtimes[len(pool.runtimes)-1].wasm = wasm
+		if memory := wasm.ExportedMemories()["flint:memory"]; memory != nil {
+			pool.startSize = uint64(memory.Min()) * wasmPage
+		}
 	}
 	return pool, nil
 }
@@ -99,7 +104,11 @@ func (pool *requestWorkers) call(ctx context.Context, route string, args []json.
 	defer func() { <-pool.cpu }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pool.invoke(ctx, route, args)
+	reply, err := pool.invoke(ctx, route, args)
+	if errors.Is(err, errNoStartMemory) {
+		err = errRuntimeBusy
+	}
+	return reply, err
 }
 
 // admit takes the given number of queue tickets, or none of them. The lock keeps two batches from

@@ -77,18 +77,23 @@ func (pool *memoryPool) full() bool { return pool.held.Load() >= serverMemoryLim
 func (pool *memoryPool) forCall() (*pooledMemory, experimental.MemoryAllocator) {
 	memory := &pooledMemory{pool: pool}
 	return memory, experimental.MemoryAllocatorFunc(func(capacity, _ uint64) experimental.LinearMemory {
-		memory.take(capacity)
+		if memory.buffer == nil && !memory.take(capacity) {
+			panic("the memory for a Flint call was not taken before it started")
+		}
 		return memory
 	})
 }
 
-func (memory *pooledMemory) take(capacity uint64) {
+// take gets the memory a call starts with, or returns false when the server has no more to give. An app
+// with a lot of literal text starts with more than one page. wazero can't handle a refusal while it
+// starts a module, so take the memory before that.
+func (memory *pooledMemory) take(capacity uint64) bool {
 	if capacity <= wasmPage {
 		memory.first = memory.pool.page()
 		memory.buffer = memory.first.bytes[:0]
-	} else {
-		memory.buffer = make([]byte, 0, capacity)
+		return true
 	}
+	return memory.Reallocate(capacity) != nil
 }
 
 type pooledMemory struct {
