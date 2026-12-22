@@ -3,7 +3,7 @@
 const Flint = (() => {
   const types = { Int: 0x7f, Float: 0x7c, Bool: 0x7f };
   const own = (object, key) => Object.hasOwn(object, key);
-  const keywords = new Set(['import', 'fn', 'def', 'if', 'else', 'end', 'true', 'false', 'type', 'game', 'each_frame', 'do', 'extern', 'server', 'while', 'and', 'or', 'choice', 'match', 'return', 'let', 'var']);
+  const keywords = new Set(['import', 'fn', 'def', 'if', 'else', 'end', 'true', 'false', 'type', 'game', 'each_frame', 'do', 'extern', 'server', 'while', 'for', 'and', 'or', 'choice', 'match', 'return', 'let', 'var']);
   const operators = new Map([
     ['or', [1]], ['and', [2]],
     ['==', [3, 0x46, 0x61]], ['!=', [3, 0x47, 0x62]],
@@ -712,7 +712,7 @@ const Flint = (() => {
     return sized([...vector(locals), ...value.code, 0x0b]);
   }
 
-  function compileGame(source, { host = false, target = 'server', library = {}, tokenize = lex, makeExpressionParser, parseProgram, checkProgram, emitModule } = {}) {
+  function compileGame(source, { host = false, target = 'server', memory = false, library = {}, tokenize = lex, makeExpressionParser, parseProgram, checkProgram, emitModule } = {}) {
     const parseSource = text => {
       const tokens = tokenize(text);
       return parseProgram ? parseProgram(tokens) : parse(tokens, makeExpressionParser);
@@ -785,6 +785,8 @@ const Flint = (() => {
     const functions = declarations.filter(fn => !fn.external && !(fn.server && target === 'browser'));
     const recordTypes = new Map(), gameLists = new Map(), frameLists = new Map();
     let offset = 0;
+    // In memory, address 0 is the empty list. Its 8 bytes stay zero, so reading its length needs no check.
+    const reserved = host && memory ? 8 : 0;
     for (const record of records) {
       const name = record.token.value;
       if (recordTypes.has(name) || own(types, name) || name === 'String' || !record.fields.length) {
@@ -814,11 +816,16 @@ const Flint = (() => {
     }
     const valueType = type => own(types, type) ? types[type] : 0x7f;
     const arrays = new Map();
+    function noteArrays(type) {
+      if (!type.startsWith('Array[')) return;
+      const element = type.slice(6, -1);
+      noteArrays(element);
+      arrays.set(type, element);
+    }
     function checkType(type, token) {
       if (host && type.startsWith('Array[')) {
-        const element = type.slice(6, -1);
-        checkType(element, token);
-        arrays.set(type, element);
+        checkType(type.slice(6, -1), token);
+        noteArrays(type);
         return;
       }
       if (!checkProgram && !own(types, type) && !(host && (type === 'String' || recordTypes.has(type) || choiceTypes.has(type)))) {
@@ -841,8 +848,9 @@ const Flint = (() => {
       if (!fields) fail(node.item, 'Unknown record type.');
       if (fields.some(field => !own(types, field.type))) fail(node.item, 'Lists only store Int, Float and Bool fields.');
       const capacity = Number(node.capacity.value);
+      offset ||= reserved;
       if (!/^\d+$/.test(node.capacity.value) || capacity < 1 ||
-          offset + 4 + 4 * capacity * fields.length > 16 * 1024 * 1024) {
+          offset + 4 + 4 * capacity * fields.length > 16 * 1024 * 1024 + reserved) {
         fail(node.capacity, 'Use a positive integer capacity within the 16 MiB storage limit.');
       }
       const layout = { offset, capacity, fields: new Map(), lifetime: node.lifetime };
@@ -865,14 +873,65 @@ const Flint = (() => {
     }
     const signatures = new Map();
     const imports = [];
+    // With the memory option, records, choices, and lists live in WebAssembly memory. Builtins are functions the
+    // backend writes into the module, and layouts tell the hosts where each field is.
+    if (memory && !emitModule) throw new Error('Values in memory need the Flint WebAssembly backend.');
+    const builtins = [];
+    const layouts = host && memory ? new Map() : null;
+    // Tests pass memory: { start } to begin near the end of a page, so growth happens at awkward moments.
+    const heap = layouts && { start: Math.ceil(Math.max(offset, memory.start ?? 8) / 8) * 8, pages: Math.ceil(offset / 65536) + 1024 };
+    function layOut(fields, first) {
+      let size = first;
+      const placed = fields.map(field => {
+        const width = field.type === 'Float' ? 8 : 4;
+        const at = Math.ceil(size / width) * width;
+        size = at + width;
+        return { name: field.token.value, type: field.type, offset: at };
+      });
+      return { size: Math.ceil(size / 8) * 8, fields: placed };
+    }
+    function addBuiltin(name, params, result, metadata) {
+      const signature = { name, params, result, ...metadata };
+      builtins.push(signature);
+      return signature;
+    }
+    const inMemory = field => ({ index: -1, offset: field.offset, result: field.type });
     const hosted = host ? { literals: [], records: new Map(), arrays: new Map(), choices: new Map() } : null;
     function addImport(module, name, params, result, metadata = {}) {
       const signature = { module, name, params, result, index: imports.length, ...metadata };
       imports.push(signature);
       return signature;
     }
+    // Every element except Float takes 4 bytes, so two versions of each list function cover all types.
+    function arrayBuiltin(operation, element) {
+      const kind = element === 'Float' ? 'Float' : 'Int';
+      const name = operation + ':' + kind;
+      const list = { type: 'Array[' + kind + ']' };
+      return builtins.find(entry => entry.name === name) ?? (operation === 'at'
+        ? addBuiltin(name, [list, { type: 'Int' }], kind, { work: 'at' })
+        : addBuiltin(name, [list, { type: kind }], list.type, { work: 'append' }));
+    }
+    // The checker asks for list operations as it finds them, so function numbers are assigned after it runs.
+    function useArray(type, operation) {
+      noteArrays(type);
+      if (!hosted.arrays.has(type)) hosted.arrays.set(type, {});
+      const operations = hosted.arrays.get(type);
+      if (operations[operation]) return;
+      const element = arrays.get(type);
+      const [params, result] = {
+        count: [[], 'Int'],
+        at: [[{ type: 'Int' }], element],
+        append: [[{ type: element }], type]
+      }[operation];
+      if (layouts) {
+        operations[operation] = operation === 'count' ? inMemory({ type: 'Int', offset: 0 }) : arrayBuiltin(operation, element);
+        return;
+      }
+      operations[operation] = addImport('flint', operation + ':' + type, [{ type }, ...params], result, { kind: 'array_' + operation });
+    }
+    const arrayFunctions = new Set(['array_count', 'array_at', 'array_append']);
     function declare(name, signature, token) {
-      if (signatures.has(name) || (hosted && (name === 'array_count' || name === 'array_at'))) fail(token, 'Duplicate function or constructor ' + name + '.');
+      if (signatures.has(name) || (hosted && arrayFunctions.has(name))) fail(token, 'Duplicate function or constructor ' + name + '.');
       signatures.set(name, signature);
     }
     if (hosted) {
@@ -883,25 +942,45 @@ const Flint = (() => {
       declare('int_text', addImport('flint', 'int_text', [{ type: 'Int' }], 'String',
         { kind: 'int_text' }), { line: 1, column: 1 });
       hosted.concat = addImport('flint', 'concat', [...stringParam, ...stringParam], 'String', { kind: 'concat' });
-      for (const [type, element] of arrays) {
-        hosted.arrays.set(type, {
-          count: addImport('flint', 'count:' + type, [{ type }], 'Int', { kind: 'array_count' }),
-          at: addImport('flint', 'at:' + type, [{ type }, { type: 'Int' }], element, { kind: 'array_at' })
-        });
+      for (const type of arrays.keys()) {
+        useArray(type, 'count');
+        useArray(type, 'at');
       }
       hosted.literal = addImport('flint', 'literal', [{ type: 'Int' }], 'String', { kind: 'literal' });
+      // With checks, every loop and function counts down and calls this at zero, so the host can stop a call that runs too long.
+      if (layouts && memory.checks) heap.check = addImport('flint', 'check', [], 'Int', { kind: 'check' }).index;
+      if (layouts) hosted.allocate = addBuiltin('flint:allocate', [{ type: 'Int' }], 'Int', { work: 'allocate' });
       for (const record of records) {
         const type = record.token.value;
-        const constructor = addImport('flint', 'new:' + type, record.fields, type, { kind: 'new' });
+        const layout = layouts && layOut(record.fields, 0);
+        layouts?.set(type, layout);
+        const constructor = layout ? addBuiltin('new:' + type, record.fields, type, { work: 'new', size: layout.size, tag: -1, offsets: layout.fields.map(field => field.offset) })
+          : addImport('flint', 'new:' + type, record.fields, type, { kind: 'new' });
         declare(type, constructor, record.token);
-        const fields = new Map();
+        const fields = new Map(layout?.fields.map(field => [field.name, inMemory(field)]));
+        hosted.records.set(type, fields);
+        if (layout) continue;
         for (const field of record.fields) {
           const name = field.token.value;
           fields.set(name, addImport('flint', 'get:' + type + ':' + name, [{ type }], field.type, { kind: 'get', field: name }));
         }
-        hosted.records.set(type, fields);
       }
       for (const [type, variants] of choiceTypes) {
+        if (layouts) {
+          // Each case uses the space after the case number, so the cases overlap.
+          const cases = [...variants.values()].map(field => layOut([field], 4));
+          const layout = { choice: true, size: Math.max(...cases.map(entry => entry.size)), fields: cases.map(entry => entry.fields[0]) };
+          layouts.set(type, layout);
+          const arms = new Map();
+          layout.fields.forEach((field, ordinal) => {
+            const variant = variants.get(field.name);
+            declare(field.name, addBuiltin('case:' + type + ':' + field.name, [variant], type,
+              { work: 'new', size: layout.size, tag: ordinal, offsets: [field.offset] }), variant.token);
+            arms.set(field.name, { get: inMemory(field), ordinal });
+          });
+          hosted.choices.set(type, { tag: inMemory({ type: 'Int', offset: 0 }), arms });
+          continue;
+        }
         const tag = addImport('flint', 'tag:' + type, [{ type }], 'Int', {
           kind: 'choice_tag', cases: [...variants.keys()]
         });
@@ -924,13 +1003,18 @@ const Flint = (() => {
       }
       for (const fn of declarations.filter(fn => fn.external && !(fn.server && target === 'browser'))) {
         const name = fn.token.value;
+        if (layouts && seen.has('sqlite') && name === 'sqlite_bind') {
+          // Adding a parameter is a plain append, so it shares items instead of copying the list each time.
+          declare(name, addBuiltin(name, fn.params, fn.result, { work: 'append' }), fn.token);
+          continue;
+        }
         declare(name, addImport('host', name, fn.params, fn.result, { kind: 'external', token: fn.token }), fn.token);
       }
     }
-    functions.forEach((fn, index) => {
+    functions.forEach(fn => {
       const name = fn.token.value;
       if (name === 'memory' && offset) fail(fn.token, 'This name is reserved for exported list memory.');
-      declare(name, { ...fn, index: imports.length + index }, fn.token);
+      declare(name, { ...fn }, fn.token);
     });
     if (formBinding) {
       const { record, token } = formBinding;
@@ -944,13 +1028,15 @@ const Flint = (() => {
       }
     }
     const checked = checkProgram?.({
-      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists,
+      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists, noteArrays, useArray,
       listDeclarations: new Map(lists.map(node => [node.token.value, { record: node.item.value, lifetime: 'game' }]))
     });
     const checkedTypes = checked?.types;
+    builtins.forEach((fn, index) => { fn.index = imports.length + index; });
+    functions.forEach((fn, index) => { signatures.get(fn.token.value).index = imports.length + builtins.length + index; });
     if (emitModule) {
-      const bytes = emitModule({ functions, imports, signatures, hosted, frameLists, gameLists, checkedTypes, propagations: checked?.propagations, offset });
-      return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, formRecord: formBinding?.record, sqlite: seen.has('sqlite'), literals: hosted?.literals ?? [] };
+      const bytes = emitModule({ functions, imports, builtins, heap, signatures, hosted, frameLists, gameLists, checkedTypes, propagations: checked?.propagations, offset });
+      return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, layouts, formRecord: formBinding?.record, sqlite: seen.has('sqlite'), literals: hosted?.literals ?? [] };
     }
     const encoder = new TextEncoder();
     const str = name => sized(encoder.encode(name));

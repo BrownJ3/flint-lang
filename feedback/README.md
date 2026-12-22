@@ -43,5 +43,5 @@ The compiler catches missing labels and stale record constructors. Displaying th
 ## Troubleshooting
 
 - **Port in use:** change `8788` in both the command and the browser URL. Keep using the same scratch directory.
-- **Build tools missing:** a built macOS `bin/flint` runs without Node. Building from source requires Go and the macOS command line tools.
+- **Build tools missing:** a built `bin/flint` runs without Node. Building from source requires Go.
 - **Need to see where a call runs:** use **Read the code** or **Server contract** in the app header. The contract shows the types, validation, and endpoint signatures available to the browser. Open `server.fl` locally to see the private bodies.

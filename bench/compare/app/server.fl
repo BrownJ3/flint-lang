@@ -1,0 +1,48 @@
+type Point {
+  x: Int
+  y: Int
+}
+
+choice Step {
+  move: Point
+  stop: Bool
+}
+
+// Flint has no way to wait yet. bench/compare/run.js adds this to a temporary copy of the runtime.
+server extern fn wait_ms(ms: Int) -> Bool
+
+server fn request(point: Point) -> Step {
+  if point.x < 0 { return stop(true) }
+  move(Point(point.x + 1, point.y))
+}
+
+server fn wait(ms: Int) -> Bool { wait_ms(ms) }
+
+server fn records(rounds: Int) -> Int {
+  var total = 0
+  var i = 0
+  while i < rounds {
+    match move(Point(i, 2)) {
+      move(point) { total = total + point.x - point.y }
+      stop(value) { total = 0 }
+    }
+    i = i + 1
+  }
+  total
+}
+
+server fn walk(rounds: Int) -> Int {
+  var points: Array[Point] = []
+  var i = 0
+  while i < 1000 {
+    points = array_append(points, Point(i, 2))
+    i = i + 1
+  }
+  var total = 0
+  i = 0
+  while i < rounds {
+    for point in points { total = total + point.x * point.y }
+    i = i + 1
+  }
+  total
+}

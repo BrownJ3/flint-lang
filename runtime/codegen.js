@@ -1,7 +1,7 @@
 'use strict';
 
 function outputBridge(context) {
-  const { functions, imports, signatures, hosted, frameLists, gameLists, checkedTypes, propagations, offset } = context;
+  const { functions, imports, signatures, hosted, frameLists, gameLists, checkedTypes, propagations, offset, builtins = [], heap } = context;
   const nodes = [];
   const ids = new WeakMap();
   const groups = [];
@@ -11,7 +11,9 @@ function outputBridge(context) {
   const listIds = new Map(lists.map((layout, index) => [layout, index]));
   const fields = lists.map(layout => [...layout.fields.values()]);
   const gameBindings = new Map([...gameLists].map(([name, layout]) => [name, listIds.get(layout)]));
-  const entries = [...imports, ...functions];
+  const entries = [...imports, ...builtins, ...functions];
+  // A value is read by calling an import, or straight from memory when index is -1.
+  const access = entry => ({ index: entry.index, offset: entry.offset ?? 0, kind: entry.result });
   const encoder = new TextEncoder();
   let params = [];
   let paramCount = 0;
@@ -49,6 +51,15 @@ function outputBridge(context) {
       },
       function_count: () => entries.length,
       import_count: () => imports.length,
+      builtin_count: () => builtins.length,
+      builtin_info(index) {
+        const fn = entries[index];
+        return { work: fn.work, size: fn.size ?? 0, tag: fn.tag ?? -1 };
+      },
+      builtin_offset: (index, param) => entries[index].offsets[param],
+      heap_start: () => heap?.start ?? 0,
+      heap_pages: () => heap?.pages ?? 0,
+      check_index: () => heap?.check ?? -1,
       function_info(index) {
         const fn = entries[index];
         return { name: fn.name ?? fn.token.value, module: fn.module ?? '',
@@ -97,23 +108,24 @@ function outputBridge(context) {
       column_by_index: (list, index) => codeColumn(fields[list][index]),
       function_index: name => signatures.get(name).index,
       intrinsic_index: name => hosted[name].index,
-      array_index: (name, kind) => hosted.arrays.get(kind)[name === 'array_at' ? 'at' : 'count'].index,
-      field_index: (kind, name) => hosted.records.get(kind).get(name).index,
+      array_item: kind => kind.slice('Array['.length, -1),
+      array_access: (name, kind) => access(hosted.arrays.get(kind)[name.slice('array_'.length)]),
+      field_access: (kind, name) => access(hosted.records.get(kind).get(name)),
       propagation_info(handle) {
         const node = nodes[handle];
         const plan = propagations.get(node);
         const choice = hosted.choices.get(checkedTypes.get(node.value));
         return {
-          tag: choice.tag.index,
-          success: choice.arms.get(plan.success).get.index,
-          failure: choice.arms.get(plan.failure).get.index,
+          tag: access(choice.tag),
+          success: access(choice.arms.get(plan.success).get),
+          failure: access(choice.arms.get(plan.failure).get),
           target: signatures.get(plan.target).index
         };
       },
       choice_variant(kind, name) {
         const choice = hosted.choices.get(kind);
         const variant = choice.arms.get(name);
-        return { tag: choice.tag.index, payload: variant.get.index, ordinal: variant.ordinal, kind: variant.get.result };
+        return { tag: access(choice.tag), payload: access(variant.get), ordinal: variant.ordinal, kind: variant.get.result };
       },
       literal_index(handle) {
         const value = JSON.parse(token(nodes[handle]).value);

@@ -1,0 +1,170 @@
+// One program, run by both the browser and server runtimes. See lists.json for the expected results.
+type Team {
+  name: String
+  members: Array[String]
+}
+
+choice Found {
+  team: Team
+  nobody: Array[Int]
+}
+
+server fn numbers() -> Array[Int] { [1, 1 + 1, -3] }
+
+server fn nothing() -> Array[String] { [] }
+
+server fn mixed_lines() -> Array[Float] {
+  [
+    1.5,
+    2.25,
+  ]
+}
+
+server fn grid() -> Array[Array[Int]] { [[1, 2], [], [3]] }
+
+server fn flags() -> Array[Bool] { [true, false, 1 < 2] }
+
+server fn sum(values: Array[Int]) -> Int {
+  var total = 0
+  for value in values { total = total + value }
+  total
+}
+
+server fn doubled(values: Array[Int]) -> Array[Int] {
+  var result: Array[Int] = []
+  for value in values { result = array_append(result, value * 2) }
+  result
+}
+
+server fn join(words: Array[String]) -> String {
+  var result = ""
+  for word in words {
+    if result != "" { result = result + ", " }
+    result = result + word
+  }
+  result
+}
+
+server fn first_long(words: Array[String], size: Int) -> String {
+  for word in words {
+    if length(word) >= size { return word }
+  }
+  "none"
+}
+
+server fn nested_total(rows: Array[Array[Int]]) -> Int {
+  var total = 0
+  for row in rows {
+    for value in row { total = total + value * array_count(row) }
+  }
+  total
+}
+
+// Two lists grow from the same start. Neither may see the other's items.
+server fn branches() -> Array[Array[Int]] {
+  let start = array_append([1, 2], 3)
+  let left = array_append(start, 4)
+  let right = array_append(start, 5)
+  let longer = array_append(left, 6)
+  let again = array_append(left, 7)
+  [start, left, right, longer, again]
+}
+
+server fn keeps_input(values: Array[Int]) -> Array[Array[Int]] {
+  let more = array_append(values, 9)
+  [values, more]
+}
+
+// The loop walks the list it started with, even when the variable changes.
+server fn grow_while_looping() -> Array[Int] {
+  var values = [1, 2, 3]
+  for value in values { values = array_append(values, value * 10) }
+  values
+}
+
+server fn teams(names: Array[String]) -> Array[Team] {
+  var result: Array[Team] = []
+  for name in names { result = array_append(result, Team(name, [])) }
+  array_append(result, Team("last", [name_of(3), "🙂"]))
+}
+
+fn name_of(value: Int) -> String { "n" + int_text(value) }
+
+server fn choose(flag: Bool) -> Array[Int] { if flag { [] } else { [7] } }
+
+server fn choose_other(flag: Bool) -> Int {
+  let picked = if flag { [7, 8] } else { [] }
+  array_count(picked)
+}
+
+server fn find(name: String) -> Found {
+  if name == "" { return nobody([]) }
+  team(Team(name, [name, "x"]))
+}
+
+server fn members(name: String) -> Array[String] {
+  match find(name) {
+    team(value) { value.members }
+    nobody(ids) { [] }
+  }
+}
+
+server fn append_empty() -> Array[Array[String]] { array_append([], []) }
+
+server fn build(size: Int) -> Int {
+  var values: Array[Int] = []
+  var index = 0
+  while index < size {
+    values = array_append(values, index)
+    index = index + 1
+  }
+  var matches = 0
+  index = 0
+  for value in values {
+    if value == index { matches = matches + 1 }
+    index = index + 1
+  }
+  matches
+}
+
+type Progress {
+  step: Int
+  done: Array[Int]
+}
+
+server fn build_in_record(size: Int) -> Int {
+  var progress = Progress(0, [])
+  while progress.step < size {
+    progress = Progress(progress.step + 1, array_append(progress.done, progress.step))
+  }
+  array_count(progress.done)
+}
+
+server fn not_finite() -> Bool {
+  let zero = 0.0
+  for value in [1.0 / zero] { if value > 1000.0 { return true } }
+  false
+}
+
+server fn typed_locals(value: Int) -> Float {
+  let whole: Int = value
+  var part: Float = 0.5
+  if whole > 1 { part = 1.5 }
+  let label: String = "ok"
+  let ready: Bool = label == "ok"
+  if ready { part } else { 0.0 }
+}
+
+// in is only special after for, so it stays usable as a name.
+server fn in(values: Array[Int]) -> Int {
+  var last = 0
+  for in in values { last = in }
+  last
+}
+
+server fn out_of_range() -> Int { array_at([1], 1) }
+
+server fn empty_index() -> Int {
+  let values: Array[Int] = []
+  array_at(values, 0)
+}

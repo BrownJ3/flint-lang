@@ -61,6 +61,9 @@ function typeBridge(context, fail) {
         return true;
       },
       remember_type(handle, kind) { annotations.set(nodes[handle], kind); return true; },
+      node_annotation: handle => nodes[handle].annotation ?? '',
+      note_type(kind) { context.noteArrays(kind); return true; },
+      use_array(kind, operation) { context.useArray(kind, operation); return true; },
       signature_type: name => signatures.get(name)?.result ?? '',
       signature_parameters: name => group(signatures.get(name)?.params),
       parameter_type: handle => nodes[handle].type,
@@ -109,6 +112,11 @@ function typeBridge(context, fail) {
         return fn.kind === 'each_frame' || (fn.value === 'init' && lifetime === 'game');
       },
       permits_frame_list: handle => frameLists.has(nodes[handle]),
+      // Browser code sees server functions as remote imports; server code sees their declarations.
+      server_function(name) {
+        const entry = signatures.get(name);
+        return entry?.kind === 'remote' || Boolean(entry?.server && entry.body);
+      },
       host_entry(name) {
         const target = signatures.get(name)?.token;
         return (gameLists.size + frameLists.size > 0) && (target?.kind === 'each_frame' || target?.value === 'init');

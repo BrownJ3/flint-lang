@@ -206,6 +206,7 @@ async function start() {
     { browser: browserLibrary, form: formLibrary, collection: collectionLibrary }, Flint, FlintHosted, bootstrapTypeChecker, bootstrapCodegen);
   program = FlintHosted.load(units.join('\n'), compiler, dom, {
     target: 'browser',
+    memory: root.dataset.flintValues === 'memory',
     async transport(name, args) {
       const response = await fetch('/rpc/' + encodeURIComponent(name), {
         method: 'POST',

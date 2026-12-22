@@ -7,13 +7,15 @@ Run `flint check . --json` from the app directory (or run `./flint check <app> -
 - Write browser.fl and server.fl. server.fl contains shared types, validation, and server fn endpoints. browser.fl defines fn mount() -> Bool and calls server functions directly with typed arguments. Server externs, server endpoint bodies, comments, and helpers that browser.fl never calls or names as event handlers stay on the server. A helper that browser.fl calls is public; never put secrets in it.
 - New code uses fn name(arg: Type) -> Type { ... }. End statements with a line break. The last expression is the result. return value exits early.
 - Types: Int (signed 32-bit), Float, Bool, String, Array[T], named records and choices. Use true and false. Boolean operators are and and or. Arithmetic operands must have the same numeric type. Use + for String concatenation.
-- let name = value declares an immutable local. var name = value declares a mutable local. name = next updates a var of the same type. Parameters are immutable. Locals have block scope; shadowing a visible name is an error.
+- let name = value declares an immutable local. var name = value declares a mutable local. Add a type with let name: Type = value; it is required when the value is [] and nothing else gives the type. name = next updates a var of the same type. Parameters are immutable. Locals have block scope; shadowing a visible name is an error.
 - type Person { name: String } declares a record. Person("Ada") constructs it in field order. Read a field with person.name.
 - choice Lookup { found: Person
  missing: String } declares typed outcomes. Construct with found(person) or missing("reason"). Use match result { found(person) { person.name } missing(message) { message } }. Cover every case.
 - Use if condition { value } else { other } for a value. Conditions are Bool; both result branches must agree. while condition { ... } loops.
 - let clean = validate(input)? unwraps the first case of a two-case choice. The second payload returns early through the unique non-success case of the enclosing function's result choice with the same payload type.
-- Array[T] results use array_count and array_at. Indexing starts at zero.
+- Lists are Array[T] values. [a, b] builds one and [] is empty where the type is known. for item in items { ... } visits each item; item is immutable and the loop has no value. array_append returns a new list, so assign it: items = array_append(items, item). array_count gives the length. array_at indexes from zero and fails when out of range. There is no map, filter, or items[0].
+- together { let a = load_a(x)
+ let b = load_b(y) } makes 2 to 16 independent server calls; each line is let name = server_fn(args), args can't use names from the same block or call another server function, and the names are usable after the block. Handle typed errors after it with match or ?. It is not a transaction.
 - For sprite code, declare game storage with items = game List[Item](capacity), and frame storage with let scratch = List[Item](capacity) directly in each_frame. Iterate with items.each { |item| ... }; item field writes mutate the list. Web app records are passed as typed values.
 - Use # or // for comments. Imports are import std.browser, import std.form[Draft], import std.collection[Record], import std.storage[Record], and import std.sqlite[Record].
 
@@ -24,6 +26,7 @@ trim(s: String) -> String
 int_text(n: Int) -> String
 array_count(a: Array[T]) -> Int
 array_at(a: Array[T], index: Int) -> T
+array_append(a: Array[T], item: T) -> Array[T]
 
 std.storage
 Server only. Stores JSON records on disk. One record type per import. Use new_id() as the key and utc_now() for an ISO timestamp. Pass empty strings for optional sorting or legacy-field names.

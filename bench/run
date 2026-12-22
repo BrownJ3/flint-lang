@@ -1,0 +1,4 @@
+#!/bin/sh
+# Compare values held outside WebAssembly with values in its memory. Close other programs first.
+cd "$(dirname "$0")/.." || exit 1
+FLINT_BENCH=1 exec go test -count=1 -run '^TestBenchmarks$' -v .

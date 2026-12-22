@@ -1,0 +1,2 @@
+# Flint checks its own sources, so Windows must not change the line endings.
+* text=auto eol=lf

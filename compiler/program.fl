@@ -5,6 +5,7 @@ extern fn syntax_error(cursor: Int, message: String) -> Int
 extern fn sequence() -> Int
 extern fn append_node(list: Int, node: Int) -> Bool
 extern fn syntax(kind: String, cursor: Int, a: Int, b: Int, c: Int) -> Int
+extern fn annotate(node: Int, kind: String) -> Int
 extern fn parameter(cursor: Int, kind: String) -> Int
 extern fn function_node(cursor: Int, params: Int, kind: String, server_token: Int, body: Int, opening: Int, closing: Int) -> Int
 extern fn add_declaration(kind: String, node: Int) -> Bool
@@ -41,20 +42,26 @@ fn parse_type(cursor: Int) -> ParsedType {
   }
 }
 
-fn parse_args(cursor: Int) -> ParsedExpression {
+fn parse_args(cursor: Int) -> ParsedExpression { parse_items(cursor, ")") }
+
+fn parse_items(cursor: Int, close: String) -> ParsedExpression {
   let args = sequence()
   var next = skip_lines(cursor)
-  if token_kind(next) != ")" {
+  if token_kind(next) != close {
     var item = parse_expression(next, 1)
     append_node(args, item.node)
     next = skip_lines(item.next)
     while token_kind(next) == "," {
-      item = parse_expression(skip_lines(next + 1), 1)
-      append_node(args, item.node)
-      next = skip_lines(item.next)
+      next = skip_lines(next + 1)
+      // Lists allow a trailing comma so each item can have its own line.
+      if close != "]" or token_kind(next) != "]" {
+        item = parse_expression(next, 1)
+        append_node(args, item.node)
+        next = skip_lines(item.next)
+      }
     }
   }
-  ParsedExpression(args, expect_token(next, ")"))
+  ParsedExpression(args, expect_token(next, close))
 }
 
 fn parse_name_or_if(cursor: Int) -> ParsedExpression {
@@ -64,6 +71,9 @@ fn parse_name_or_if(cursor: Int) -> ParsedExpression {
     parse_if(cursor, false)
   } else if kind == "match" {
     parse_match(cursor)
+  } else if kind == "[" {
+    let items = parse_items(next, "]")
+    ParsedExpression(syntax("array", cursor, items.node, -1, -1), items.next)
   } else if kind != "name" {
     ParsedExpression(syntax_error(cursor, "Expected an expression."), cursor)
   } else if token_kind(next) == "(" {
@@ -182,6 +192,21 @@ fn parse_while(cursor: Int) -> ParsedExpression {
   }
 }
 
+fn parse_for(cursor: Int) -> ParsedExpression {
+  let item = cursor + 1
+  let after_item = require_kind(item, "name", "a loop variable")
+  if token_value(after_item) != "in" { syntax_error(after_item, "Expected in after the loop variable.") }
+  let items = parse_expression(after_item + 1, 1)
+  let body = braced_block(items.next)
+  ParsedExpression(syntax("for", cursor, item, items.node, body.node), body.next)
+}
+
+// The checker decides what may go inside, so its messages can name the rule that was broken.
+fn parse_together(cursor: Int) -> ParsedExpression {
+  let body = braced_block(cursor + 1)
+  ParsedExpression(syntax("together", cursor, body.node, -1, -1), body.next)
+}
+
 fn parse_name_statement(cursor: Int) -> ParsedExpression {
   let next_kind = token_kind(cursor + 1)
   if next_kind == "=" {
@@ -202,8 +227,13 @@ fn parse_name_statement(cursor: Int) -> ParsedExpression {
 
 fn parse_binding(cursor: Int, kind: String) -> ParsedExpression {
   let name = cursor + 1
-  let equal = require_kind(name, "name", "a local name")
-  let start = expect_token(equal, "=")
+  let after_name = require_kind(name, "name", "a local name")
+  if token_kind(after_name) == ":" {
+    let annotation = parse_type(after_name + 1)
+    let value = parse_expression(expect_token(annotation.next, "="), 1)
+    return ParsedExpression(annotate(syntax(kind, name, value.node, -1, -1), annotation.name), value.next)
+  }
+  let start = expect_token(after_name, "=")
   if token_value(start) == "List" and token_kind(start + 1) == "[" {
     if kind != "let" { syntax_error(name, "Declare a frame list with let.") }
     parse_list(name, false)
@@ -219,6 +249,8 @@ fn parse_statement(cursor: Int) -> ParsedExpression {
     let value = parse_expression(cursor + 1, 1)
     ParsedExpression(syntax("return", cursor, value.node, -1, -1), value.next)
   } else if kind == "while" { parse_while(cursor) }
+  else if kind == "for" { parse_for(cursor) }
+  else if kind == "together" { parse_together(cursor) }
   else if kind == "let" or kind == "var" { parse_binding(cursor, kind) }
   else if kind == "name" { parse_name_statement(cursor) }
   else { parse_expression(cursor, 1) }

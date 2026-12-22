@@ -6,7 +6,11 @@
     { "include": "#comments" },
     { "include": "#strings" },
     { "include": "#declarations" },
-    { "name": "keyword.control.flint", "match": "\\b(?:import|if|else|while|return|match|each_frame|do|end)\\b" },
+    {
+      "match": "\\b(for)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]+(in)\\b",
+      "captures": { "1": { "name": "keyword.control.flint" }, "3": { "name": "keyword.control.flint" } }
+    },
+    { "name": "keyword.control.flint", "match": "\\b(?:import|if|else|while|for|return|match|each_frame|do|end)\\b" },
     { "name": "storage.modifier.flint", "match": "\\b(?:server|extern|game|let|var)\\b" },
     { "name": "keyword.operator.logical.flint", "match": "\\b(?:and|or)\\b" },
     { "name": "constant.language.boolean.flint", "match": "\\b(?:true|false)\\b" },

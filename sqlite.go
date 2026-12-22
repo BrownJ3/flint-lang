@@ -1,31 +1,5 @@
 package main
 
-/*
-#cgo LDFLAGS: -lsqlite3
-#include <sqlite3.h>
-#include <stdlib.h>
-
-static int flint_sqlite_bind(sqlite3_stmt *statement, int index, const char *value, int length) {
-	return sqlite3_bind_text(statement, index, value, length, SQLITE_TRANSIENT);
-}
-static int flint_sqlite_select(void *context, int action, const char *a, const char *b, const char *database, const char *trigger) {
-	switch (action) {
-	case SQLITE_SELECT:
-	case SQLITE_READ:
-	case SQLITE_FUNCTION:
-	case SQLITE_RECURSIVE:
-		return SQLITE_OK;
-	default:
-		return SQLITE_DENY;
-	}
-}
-
-static void flint_sqlite_limit_to_select(sqlite3 *db, int enabled) {
-	sqlite3_set_authorizer(db, enabled ? flint_sqlite_select : NULL, NULL);
-}
-*/
-import "C"
-
 import (
 	"context"
 	"encoding/json"
@@ -34,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unsafe"
+	"time"
+
+	"github.com/ncruces/go-sqlite3"
 )
 
 type sqliteDB struct {
-	handle *C.sqlite3
+	connection *sqlite3.Conn
 }
 
 func openSQLite(directory string) (*sqliteDB, error) {
@@ -55,7 +31,7 @@ func openSQLite(directory string) (*sqliteDB, error) {
 		return nil, err
 	}
 
-	db, err := connectSQLite(path, C.SQLITE_OPEN_READWRITE, 5000)
+	db, err := connectSQLite(path, sqlite3.OPEN_READWRITE, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -70,18 +46,16 @@ func openSQLite(directory string) (*sqliteDB, error) {
 	return db, nil
 }
 
-func connectSQLite(path string, mode, busyMS int) (*sqliteDB, error) {
-	name := C.CString(path)
-	defer C.free(unsafe.Pointer(name))
-	db := &sqliteDB{}
-	flags := mode | C.SQLITE_OPEN_NOFOLLOW
-	if code := C.sqlite3_open_v2(name, &db.handle, C.int(flags), nil); code != C.SQLITE_OK {
-		err := db.failure()
-		db.close()
-		return nil, err
+func connectSQLite(path string, mode sqlite3.OpenFlag, wait time.Duration) (*sqliteDB, error) {
+	connection, err := sqlite3.OpenFlags(path, mode|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		return nil, fmt.Errorf("SQLite: %w", err)
 	}
-	C.sqlite3_busy_timeout(db.handle, C.int(busyMS))
-	return db, nil
+	if err := connection.BusyTimeout(wait); err != nil {
+		connection.Close()
+		return nil, fmt.Errorf("SQLite: %w", err)
+	}
+	return &sqliteDB{connection}, nil
 }
 
 type sqliteRuntime struct {
@@ -100,10 +74,13 @@ func openSQLiteRuntime(directory string, count int) (*sqliteRuntime, error) {
 		return nil, err
 	}
 	// An external writer should fail promptly without occupying the request pool for seconds.
-	C.sqlite3_busy_timeout(writer.handle, 200)
+	if err := writer.connection.BusyTimeout(200 * time.Millisecond); err != nil {
+		writer.close()
+		return nil, err
+	}
 	db := &sqliteRuntime{writer: writer, readers: make(chan *sqliteDB, count), write: make(chan struct{}, 1)}
 	for range count {
-		reader, err := connectSQLite(filepath.Join(path, "app.sqlite3"), C.SQLITE_OPEN_READONLY, 200)
+		reader, err := connectSQLite(filepath.Join(path, "app.sqlite3"), sqlite3.OPEN_READONLY, 200*time.Millisecond)
 		if err != nil {
 			db.close()
 			return nil, err
@@ -143,11 +120,17 @@ func (db *sqliteRuntime) call(ctx context.Context, operation string, args []json
 }
 
 func (db *sqliteDB) close() {
-	C.sqlite3_close(db.handle)
+	db.connection.Close()
 }
 
-func (db *sqliteDB) failure() error {
-	return fmt.Errorf("SQLite: %s", C.GoString(C.sqlite3_errmsg(db.handle)))
+// onlySelect stops a query from doing anything but reading.
+func onlySelect(action sqlite3.AuthorizerActionCode, _, _, _, _ string) sqlite3.AuthorizerReturnCode {
+	switch action {
+	case sqlite3.AUTH_SELECT, sqlite3.AUTH_READ, sqlite3.AUTH_FUNCTION, sqlite3.AUTH_RECURSIVE:
+		return sqlite3.AUTH_OK
+	default:
+		return sqlite3.AUTH_DENY
+	}
 }
 
 // The selected column contains the JSON representation of the imported Flint type.
@@ -155,48 +138,41 @@ func (db *sqliteDB) run(sql string, readOnly bool, params ...string) ([]json.Raw
 	if strings.IndexByte(sql, 0) >= 0 {
 		return nil, errors.New("SQLite statement contains a zero byte")
 	}
-	source := C.CString(sql)
-	defer C.free(unsafe.Pointer(source))
 	if readOnly {
-		C.flint_sqlite_limit_to_select(db.handle, 1)
-		defer C.flint_sqlite_limit_to_select(db.handle, 0)
+		if err := db.connection.SetAuthorizer(onlySelect); err != nil {
+			return nil, fmt.Errorf("SQLite: %w", err)
+		}
+		defer db.connection.SetAuthorizer(nil)
 	}
-	var stmt *C.sqlite3_stmt
-	var tail *C.char
-	if code := C.sqlite3_prepare_v2(db.handle, source, -1, &stmt, &tail); code != C.SQLITE_OK {
-		return nil, db.failure()
+	stmt, tail, err := db.connection.Prepare(sql)
+	if err != nil {
+		return nil, fmt.Errorf("SQLite: %w", err)
 	}
-	defer C.sqlite3_finalize(stmt)
-	if stmt == nil || strings.TrimSpace(C.GoString(tail)) != "" {
+	defer stmt.Close()
+	if stmt == nil || strings.TrimSpace(tail) != "" {
 		return nil, errors.New("SQLite needs one statement")
 	}
-	if readOnly && (C.sqlite3_stmt_readonly(stmt) == 0 || C.sqlite3_column_count(stmt) != 1) {
+	if readOnly && (!stmt.ReadOnly() || stmt.ColumnCount() != 1) {
 		return nil, errors.New("sqlite_query needs a read-only statement returning one column")
 	}
-	if int(C.sqlite3_bind_parameter_count(stmt)) != len(params) {
+	if stmt.BindCount() != len(params) {
 		return nil, errors.New("SQLite parameter count does not match")
 	}
 	for index, param := range params {
-		value := C.CString(param)
-		code := C.flint_sqlite_bind(stmt, C.int(index+1), value, C.int(len(param)))
-		C.free(unsafe.Pointer(value))
-		if code != C.SQLITE_OK {
-			return nil, db.failure()
+		if err := stmt.BindText(index+1, param); err != nil {
+			return nil, fmt.Errorf("SQLite: %w", err)
 		}
 	}
 
 	rows := make([]json.RawMessage, 0)
-	for {
-		switch C.sqlite3_step(stmt) {
-		case C.SQLITE_ROW:
-			value := C.sqlite3_column_text(stmt, 0)
-			rows = append(rows, C.GoBytes(unsafe.Pointer(value), C.sqlite3_column_bytes(stmt, 0)))
-		case C.SQLITE_DONE:
-			return rows, nil
-		default:
-			return nil, db.failure()
-		}
+	for stmt.Step() {
+		// SQLite owns the text and reuses it for the next row.
+		rows = append(rows, append([]byte{}, stmt.ColumnRawText(0)...))
 	}
+	if err := stmt.Err(); err != nil {
+		return nil, fmt.Errorf("SQLite: %w", err)
+	}
+	return rows, nil
 }
 
 func (db *sqliteDB) migrate(directory string) error {

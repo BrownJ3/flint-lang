@@ -19,9 +19,9 @@ fn word_code(code: Int) -> Bool { letter(code) or digit(code) }
 
 fn keyword(word: String) -> Bool {
   let declarations = word == "import" or word == "fn" or word == "def" or word == "type" or word == "extern" or word == "server" or word == "let" or word == "var"
-  let flow = word == "if" or word == "else" or word == "end" or word == "while" or word == "do" or word == "return"
+  let flow = word == "if" or word == "else" or word == "end" or word == "while" or word == "for" or word == "do" or word == "return"
   let logic = word == "true" or word == "false" or word == "and" or word == "or"
-  declarations or flow or logic or word == "game" or word == "each_frame" or word == "choice" or word == "match"
+  declarations or flow or logic or word == "game" or word == "each_frame" or word == "choice" or word == "match" or word == "together"
 }
 
 fn hex_digit(code: Int) -> Bool {
