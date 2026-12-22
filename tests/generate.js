@@ -30,9 +30,10 @@ function generateProgram(seed) {
   const anyCase = type => type === 'Tree' && random(4) ? choices.Tree[0] : pick(choices[type]);
   const functions = [];
   let names = 0;
+  const shared = ['s0', 's1'];
 
   function leaf(type, scope) {
-    const known = scope.filter(local => local.type === type);
+    const known = scope.filter(local => local.type === type && !local.parts);
     const fields = scope.flatMap(local => (records[local.type] ?? [])
       .filter(([, kind]) => kind === type).map(([name]) => local.name + '.' + name));
     const options = [...known.map(local => local.name), ...fields];
@@ -40,7 +41,7 @@ function generateProgram(seed) {
     if (type === 'Int') return String(random(2000) - 1000);
     if (type === 'Float') return (random(2) ? '-' : '') + random(100) + '.' + pick(['0', '5', '125']);
     if (type === 'Bool') return pick(['true', 'false']);
-    if (type === 'String') return pick(['""', '"a"', '"Adá"', '"🙂 ok"']);
+    if (type === 'String') return pick(['""', '"a"', '"Adá"', '"🙂 ok"', '"' + 'long é '.repeat(20) + '"']);
     if (type.endsWith('?')) return random(3) ? 'some(' + leaf(type.slice(0, -1), scope) + ')' : 'none';
     if (type.startsWith('Array[')) return '[]';
     if (records[type]) return type + '(' + records[type].map(([, kind]) => leaf(kind, scope)).join(', ') + ')';
@@ -54,6 +55,14 @@ function generateProgram(seed) {
     if (callable.length && random(4) === 0) {
       const fn = pick(callable);
       return fn.name + '(' + fn.params.map(next).join(', ') + ')';
+    }
+    // A block may use a name that the statement around it is still defining, for a different type.
+    const free = shared.filter(name => !scope.some(local => local.name === name));
+    if (free.length && random(6) === 0) {
+      const local = { name: pick(free), type: pick(Object.keys(records).filter(name => records[name].some(([, kind]) => scalars.includes(kind)))), parts: true };
+      const inside = [...scope, local];
+      return 'if ' + next('Bool') + ' { let ' + local.name + ' = ' + local.type + '(' + records[local.type].map(([, kind]) => leaf(kind, scope)).join(', ') + ')\n'
+        + value(type, inside, depth - 1) + ' } else { ' + next(type) + ' }';
     }
     if (random(6) === 0) return 'if ' + next('Bool') + ' { ' + next(type) + ' } else { ' + next(type) + ' }';
     if (random(5) === 0) {
@@ -129,6 +138,25 @@ function generateProgram(seed) {
       total + ' = ' + value(kind, inside, 1),
       'if ' + value('Bool', inside, 1) + ' { return ' + value(result, inside, 1) + ' }', '}');
     scope.push({ name: total, type: kind });
+    // Only the fields of this record are read, so the compiler never needs to make it.
+    const parts = { name: pick(shared), type: pick(Object.keys(records)), parts: true };
+    const remake = around => parts.type + '(' + records[parts.type].map(([, kind]) => value(kind, around, 1)).join(', ') + ')';
+    lines.push('var ' + parts.name + ' = ' + remake(scope));
+    scope.push(parts);
+    // This loop keeps only scalars, or now and then a larger value, while each turn makes others.
+    const turn = 'v' + names++, made = 'v' + names++, inner = 'v' + names++;
+    const kept = { name: 'v' + names++, type: pick(random(3) ? scalars.slice(0, 3) : all) };
+    const temporary = { name: made, type: pick(all) };
+    lines.push('var ' + kept.name + ': ' + kept.type + ' = ' + value(kept.type, scope, 1), 'var ' + turn + ' = 0');
+    const around = [...scope, kept, { name: turn, type: 'Int' }];
+    const within = [...around, temporary];
+    lines.push('while ' + turn + ' < ' + (1 + random(4)) + ' and ' + value('Bool', around, 1) + ' {', turn + ' = ' + turn + ' + 1',
+      'var ' + made + ': ' + temporary.type + ' = ' + value(temporary.type, around, 2),
+      'for ' + inner + ' in [1, 2] { ' + made + ' = ' + value(temporary.type, [...within, { name: inner, type: 'Int' }], 1) + ' }',
+      'if ' + value('Bool', within, 1) + ' { ' + parts.name + ' = ' + remake(within) + ' }',
+      'if ' + value('Bool', within, 1) + ' { ' + kept.name + ' = ' + value(kept.type, within, 2) + ' }',
+      'if ' + value('Bool', within, 1) + ' and ' + value('Bool', within, 1) + ' { return ' + value(result, within, 1) + ' }', '}');
+    scope.push(kept);
     if (result === 'Checked') {
       lines.push('let unwrapped = (' + value('Checked', scope, 1) + ')?');
       scope.push({ name: 'unwrapped', type: 'Pair' });

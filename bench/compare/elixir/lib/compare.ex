@@ -39,6 +39,7 @@ defmodule Compare.Router do
 
   defp run("records", rounds) when is_int(rounds), do: {:ok, records(0, rounds, 0)}
   defp run("walk", rounds) when is_int(rounds), do: {:ok, walk(rounds)}
+  defp run("words", rounds) when is_int(rounds), do: {:ok, words(0, rounds, 0)}
 
   defp run("wait", ms) when is_int(ms) and ms >= 0 do
     Process.sleep(ms)
@@ -72,6 +73,12 @@ defmodule Compare.Router do
   defp walk(rounds) do
     points = for i <- 0..999, do: %{x: i, y: 2}
     Enum.reduce(1..rounds//1, 0, fn _, total -> visit(points, total) end)
+  end
+
+  defp words(i, rounds, total) when i >= rounds, do: total
+
+  defp words(i, rounds, total) do
+    if "item " <> Integer.to_string(i) == "item 7", do: words(i + 1, rounds, wrap(total + 1)), else: words(i + 1, rounds, total)
   end
 
   defp visit([], total), do: total

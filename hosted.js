@@ -8,6 +8,30 @@ const FlintHosted = (() => {
     }
   }
 
+  let encoder, decoder;
+  // Most strings are short and plain, and then a loop costs less than the browser's own converters.
+  function encodeText(value) {
+    if (value.length > 64) return (encoder ??= new TextEncoder()).encode(value);
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code > 127) return (encoder ??= new TextEncoder()).encode(value);
+      scratch[i] = code;
+    }
+    return scratch.subarray(0, value.length);
+  }
+  const scratch = new Uint8Array(64);
+  function decodeText(bytes) {
+    // Keep a byte order mark, because it is part of the text.
+    decoder ??= new TextDecoder('utf-8', { ignoreBOM: true });
+    if (bytes.length > 64) return decoder.decode(bytes);
+    let text = '';
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] > 127) return decoder.decode(bytes);
+      text += String.fromCharCode(bytes[i]);
+    }
+    return text;
+  }
+
   function load(source, compiler, bindings = {}, { target = 'server', transport, memory = false } = {}) {
     return instantiate(compiler.compileGame(source, { host: true, target, memory }), bindings, transport);
   }
@@ -94,7 +118,19 @@ const FlintHosted = (() => {
       // Inside a call a missing optional is 0. Numbers, Bools, and lists can also be 0, so an optional one
       // is held in a box.
       const boxed = type => ['Int', 'Float', 'Bool'].includes(type) || type.startsWith('Array[');
+      // A string in memory is its length in bytes, the address of its text, and a buffer it can grow in, or 0.
+      function writeText(value) {
+        const text = encodeText(value);
+        const address = instance.exports['flint:allocate'](16 + Math.ceil(text.length / 8) * 8);
+        const data = memory();
+        [text.length, address + 16, 0].forEach((part, index) => data.setInt32(address + 4 * index, part, true));
+        new Uint8Array(data.buffer).set(text, address + 16);
+        return address;
+      }
+      const readText = address => decodeText(
+        new Uint8Array(memory().buffer, memory().getInt32(address + 4, true), memory().getInt32(address, true)));
       function put(type, value) {
+        if (type === 'String' && program.layouts) return writeText(value);
         if (type === 'String' && strings.has(value)) return strings.get(value);
         const handle = handles.push({ type, value });
         if (type === 'String') strings.set(value, handle);
@@ -108,7 +144,7 @@ const FlintHosted = (() => {
           const present = type.slice(0, -1);
           if (!boxed(present)) return decode(present, value);
         }
-        if (program.layouts && type !== 'String') return value;
+        if (program.layouts) return type === 'String' ? readText(value) : value;
         if (value === 0 && program.arrays.has(type)) return { items: [], length: 0 };
         const entry = handles[value - 1];
         if (!entry || entry.type !== type) throw new Error('Invalid Flint handle for ' + type + '.');
@@ -195,7 +231,7 @@ const FlintHosted = (() => {
       // Code in the module leaves its reason in a global before it stops the call.
       function explain(error) {
         const failure = instance.exports['flint:failure']?.value;
-        if (failure === 1) return new RangeError('This call needs more memory than the 64 MB limit.');
+        if (failure === 1) return new RangeError('This call needs more memory than the 256 MB limit.');
         return failure === 2 ? new RangeError('Flint array index is out of bounds.') : error;
       }
 

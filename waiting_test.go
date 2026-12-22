@@ -97,8 +97,45 @@ server fn extend(x: Int) -> Int {
   while true { n = n + length(value + "a") }
   n
 }
+server fn compare(x: Int) -> Int {
+  let left = long(x)
+  let right = long(x)
+  var n = 0
+  while true { if left == right { n = n + 1 } }
+  n
+}
+server fn join(x: Int) -> Int {
+  let value = long(x)
+  var n = 0
+  while true { if "a" + value == "b" { n = n + 1 } }
+  n
+}
+server fn short(x: Int) -> Int {
+  let items = [x, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  var n = 0
+  for a0 in items { for a1 in items { for a2 in items { for a3 in items { for a4 in items { for a5 in items { for a6 in items { for a7 in items { for a8 in items { for a9 in items { for a10 in items { for a11 in items { n = n + a0 }}}}}}}}}}}}
+  n
+}
+fn few(x: Int) -> Int {
+  var n = x
+  while n < x + 3 { n = n + 1 }
+  n
+}
+server fn often(x: Int) -> Int {
+  var n = x
+  while true { n = few(n) - 3 }
+  n
+}
+server fn copy(x: Int) -> Int {
+  var items = [1]
+  while array_count(items) < x { items = array_append(items, 1) }
+  let other = array_append(items, 2)
+  var n = 0
+  while true { n = n + array_count(array_append(items, 3)) }
+  n
+}
 `, &storage{}, 2)
-	for _, call := range [][2]string{{"loop", "1"}, {"visit", "1"}, {"branch", "60"}, {"measure", "20"}, {"tidy", "20"}, {"extend", "20"}} {
+	for _, call := range [][2]string{{"loop", "1"}, {"visit", "1"}, {"short", "1"}, {"often", "1"}, {"branch", "60"}, {"measure", "20"}, {"tidy", "20"}, {"extend", "20"}, {"compare", "18"}, {"join", "20"}, {"copy", "3000000"}} {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		start := time.Now()
 		_, err := workers.call(ctx, call[0], raw(call[1]))
@@ -391,8 +428,9 @@ server fn many(rounds: Int) -> Int {
 	if reply, err := workers.call(t.Context(), "wide", raw("20000")); err != nil || string(reply.Result) != "2" {
 		t.Errorf("shallow calls returned %s, %v", reply.Result, err)
 	}
-	if _, err := workers.call(t.Context(), "many", raw("100000000")); !errors.Is(err, errCallText) {
-		t.Errorf("endless new strings returned %v, want the limit for text and nested calls", err)
+	// Each turn of a loop reuses the space of the last one, so endless new strings fit.
+	if reply, err := workers.call(t.Context(), "many", raw("20000000")); err != nil || string(reply.Result) != "20000000" {
+		t.Errorf("many new strings returned %s, %v", reply.Result, err)
 	}
 	// Endless recursion fills the engine's own stack limit first.
 	if _, err := workers.call(t.Context(), "forever", raw("1")); err == nil || !strings.Contains(err.Error(), "stack overflow") {
@@ -522,4 +560,144 @@ func TestJoinedTextNeverChanges(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A loop can finish with the end of the heap far below the furthest place it wrote. All of it must be
+// cleared before another call gets the memory.
+func TestMemoryALoopReusedIsCleared(t *testing.T) {
+	workers := startMemoryWorkers(t, `type Row {
+  a: Int
+  b: Int
+}
+server fn low(size: Int) -> Int {
+  var turns = 0
+  while turns < 3 {
+    var rows: Array[Row] = []
+    while array_count(rows) < size { rows = array_append(rows, Row(-1, -1)) }
+    turns = turns + 1
+  }
+  turns
+}
+server fn words(size: Int) -> Int {
+  var n = 0
+  for turn in [1, 2, 3] {
+    var text = "secret"
+    while length(text) < size { text = text + text }
+    n = n + 1
+  }
+  n
+}
+server fn stopped(size: Int) -> Int {
+  var turns = 0
+  while turns < 3 {
+    var rows: Array[Row] = []
+    while array_count(rows) < size { rows = array_append(rows, Row(-1, -1)) }
+    if turns == 1 { return array_at([1], size) }
+    turns = turns + 1
+  }
+  turns
+}
+`, &storage{}, 1)
+	for _, size := range []string{"5", "500", "2000", "20000", "100000"} {
+		for _, name := range []string{"low", "words", "stopped"} {
+			reply, err := workers.call(t.Context(), name, raw(size))
+			if name == "stopped" {
+				if !errors.Is(err, errArrayIndex) {
+					t.Errorf("%s(%s) returned %s, %v", name, size, reply.Result, err)
+				}
+			} else if err != nil || string(reply.Result) != "3" {
+				t.Errorf("%s(%s) returned %s, %v", name, size, reply.Result, err)
+			}
+			checkClean(t, workers)
+			// Larger buffers are kept too, so look inside the one the next call would get.
+			if held, _ := workers.memory.buffers.Get().(*[]byte); held != nil {
+				for i, value := range (*held)[:cap(*held)] {
+					if value != 0 {
+						t.Fatalf("after %s(%s), byte %d of a kept buffer is %d", name, size, i, value)
+					}
+				}
+				workers.memory.buffers.Put(held)
+			}
+		}
+	}
+}
+
+// The older path holds every string until the call ends, so there endless new strings reach a limit.
+func TestTextOutsideMemoryIsLimited(t *testing.T) {
+	vm := startEngine()
+	defer vm.close()
+	app, err := prepareSources(vm, appSources{browser: "fn mount() -> Bool { true }\n", server: `server fn many(rounds: Int) -> Int {
+  var i = 0
+  while i < rounds {
+    let text = int_text(i)
+    i = i + 1
+  }
+  i
+}
+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers, err := startRequestWorkers(&storage{}, app.image, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workers.close()
+	if _, err := workers.call(t.Context(), "many", raw("100000000")); !errors.Is(err, errCallText) {
+		t.Errorf("endless new strings returned %v, want the limit for text and nested calls", err)
+	}
+}
+
+// Text written in the app is copied into every call's memory, so it must count toward the server's limit.
+func TestLiteralTextCountsTowardTheLimit(t *testing.T) {
+	text := strings.Repeat("literal ", 1<<17)
+	workers := startMemoryWorkers(t, `import std.time
+server fn hold(ms: Int) -> Int {
+  wait_ms(ms)
+  length("`+text+`")
+}
+server fn quick(x: Int) -> Int { x }
+`, &storage{}, 2)
+	done := make(chan error, 8)
+	for range cap(done) {
+		go func() {
+			reply, err := workers.call(t.Context(), "hold", raw("300"))
+			if err == nil && string(reply.Result) != "1048576" {
+				err = errors.New("got " + string(reply.Result))
+			}
+			done <- err
+		}()
+	}
+	most := int64(0)
+	for finished := 0; finished < cap(done); {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+			finished++
+		case <-time.After(5 * time.Millisecond):
+			most = max(most, workers.memory.held.Load())
+		}
+	}
+	if most < int64(cap(done))<<20 {
+		t.Errorf("%d waiting calls with 1 MB of literal text counted %d bytes", cap(done), most)
+	}
+	workers.memory.held.Add(serverMemoryLimit)
+	if _, err := workers.invoke(t.Context(), "quick", raw("0")); !errors.Is(err, errNoStartMemory) {
+		t.Errorf("a full server returned %v, want its memory limit", err)
+	}
+	workers.memory.held.Add(-serverMemoryLimit)
+	// The last call to be let in can find no room left. It gets the busy reply, which is safe to retry.
+	workers.memory.held.Add(serverMemoryLimit/8*7 - 1)
+	workers.startSize = serverMemoryLimit / 4
+	if _, err := workers.call(t.Context(), "quick", raw("0")); !errors.Is(err, errRuntimeBusy) {
+		t.Errorf("a call with no room to start returned %v, want busy", err)
+	}
+	workers.memory.held.Add(-(serverMemoryLimit/8*7 - 1))
+	workers.startSize = 17 * wasmPage
+	if _, err := workers.call(t.Context(), "hold", raw("0")); err != nil {
+		t.Error(err)
+	}
+	checkClean(t, workers)
 }

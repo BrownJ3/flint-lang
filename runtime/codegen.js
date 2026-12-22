@@ -18,6 +18,15 @@ function outputBridge(context) {
   let params = [];
   let paramCount = 0;
   let localTypes = [];
+  let makerSlots = new Map();
+  let turnSlot = -1;
+  // In memory, each literal is a finished string placed before the heap.
+  const literalStart = heap?.literals ?? 0;
+  const literalData = [];
+  const literalAddresses = new Map();
+  const align = size => Math.ceil(size / 8) * 8;
+  // One entry for the function and one for each loop around the code being written.
+  let regions = [];
   const newBuffer = (bytes = []) => buffers.push(bytes) - 1;
   function id(node) {
     if (!node) return -1;
@@ -27,6 +36,45 @@ function outputBridge(context) {
   const group = items => items ? groups.push(items) - 1 : -1;
   const codeColumn = column => ({ offset: column.offset, kind: column.type });
   const token = node => node.token ?? node;
+
+  // Names in this function that only ever hold a record made right there and are only read one field at a
+  // time. Nothing else can see such a record, so its fields can live in slots and it is never made.
+  let fieldNames = new Set();
+  const spreadLimit = 1000;
+  const spread = new WeakMap(); // from a name's slot to the fields it holds
+  const made = node => {
+    const entry = node?.kind === 'call' ? entries[signatures.get(token(node).value)?.index] : null;
+    return entry?.work === 'new' ? entry : null;
+  };
+  const madeRecord = node => {
+    const entry = made(node);
+    return entry && entry.tag < 0 && hosted.records.has(entry.result) ? entry : null;
+  };
+  function findFieldNames(body) {
+    const found = new Set();
+    const whole = new Set();
+    let slots = 0;
+    const pending = [...body];
+    while (pending.length) {
+      const node = pending.pop();
+      if (Array.isArray(node)) { for (const part of node) pending.push(part); continue; }
+      if (!node || typeof node !== 'object') continue;
+      const name = token(node).value;
+      if (node.kind === 'read') whole.add(name);
+      if (node.kind === 'assign' || node.kind === 'let' || node.kind === 'var') {
+        const entry = madeRecord(node.value);
+        if (entry) { found.add(name); slots += entry.params.length; } else whole.add(name);
+      }
+      if (node.kind === 'match') {
+        const chosen = made(node.value)?.tag >= 0 && node.cases.find(arm => token(arm.tag).value === token(node.value).value);
+        const entry = chosen && madeRecord(node.value.args[0]);
+        if (entry) { found.add(token(chosen.binding).value); slots += entry.params.length; }
+      }
+      for (const [key, part] of Object.entries(node)) if (key !== 'token' && part && typeof part === 'object') pending.push(part);
+    }
+    // Engines limit the slots in one function.
+    return slots > spreadLimit ? new Set() : new Set([...found].filter(name => !whole.has(name)));
+  }
 
   return {
     bytes: handle => Uint8Array.from(buffers[handle]),
@@ -54,11 +102,33 @@ function outputBridge(context) {
       builtin_count: () => builtins.length,
       builtin_info(index) {
         const fn = entries[index];
-        return { work: fn.work, size: fn.size ?? 0, tag: fn.tag ?? -1 };
+        return { work: fn.work ?? '', size: fn.size ?? 0, tag: fn.tag ?? -1 };
       },
       builtin_offset: (index, param) => entries[index].offsets[param],
-      heap_start: () => heap?.start ?? 0,
-      heap_pages: () => heap?.pages ?? 0,
+      heap_start: () => heap ? Math.max(heap.start, literalStart + literalData.length) : 0,
+      heap_pages: () => heap ? heap.pages + Math.ceil(literalData.length / 65536) : 0,
+      literal_start: () => literalStart,
+      literal_bytes: () => newBuffer([...literalData]),
+      begin_region() {
+        regions.push({ lowest: Infinity, allocates: false });
+        return true;
+      },
+      // Says whether a loop makes values and keeps none of them. The slots before mark are from outside it.
+      end_region(mark) {
+        const region = regions.pop();
+        const around = regions.at(-1);
+        around.lowest = Math.min(around.lowest, region.lowest);
+        around.allocates ||= region.allocates;
+        return region.allocates && region.lowest >= mark;
+      },
+      note_call(index) {
+        if (regions.length && !['at', 'equal'].includes(entries[index].work)) regions.at(-1).allocates = true;
+        return true;
+      },
+      note_assign(slot, kind) {
+        if (!['Int', 'Float', 'Bool'].includes(kind)) regions.at(-1).lowest = Math.min(regions.at(-1).lowest, slot);
+        return true;
+      },
       check_index: () => heap?.check ?? -1,
       function_info(index) {
         const fn = entries[index];
@@ -79,6 +149,10 @@ function outputBridge(context) {
       scope_reset(index) {
         const fn = entries[index];
         localTypes = [];
+        makerSlots = new Map();
+        turnSlot = -1;
+        fieldNames = heap ? findFieldNames(fn.body) : new Set();
+        regions = [{ lowest: Infinity, allocates: false }];
         params = fn.params;
         paramCount = params.length;
         const locals = new Map(fn.params.map((param, index) => [param.token.value, { index, list: -1 }]));
@@ -99,6 +173,51 @@ function outputBridge(context) {
       },
       allocate_slot: kind => paramCount + localTypes.push(kind) - 1,
       slot_types: () => localTypes,
+      // Says whether this name can hold the record's fields in slots instead of a real record.
+      can_spread(scope, name, value) {
+        const slot = scopes[scope].locals.get(name);
+        return fieldNames.has(name) && Boolean(madeRecord(nodes[value])) && (!slot || spread.has(slot));
+      },
+      // The first of the slots that hold this name's fields. This makes the name visible, so call it only
+      // after the record's values are worked out: a block inside them may use the same name.
+      spread_slots(scope, name, value) {
+        const entry = madeRecord(nodes[value]);
+        const locals = scopes[scope].locals;
+        if (!locals.has(name)) {
+          const index = paramCount + localTypes.length;
+          localTypes.push(...entry.params.map(param => param.type));
+          const slot = { index, list: -1 };
+          spread.set(slot, entry.params.map(param => param.token.value));
+          locals.set(name, slot);
+        }
+        return locals.get(name).index;
+      },
+      field_slot(scope, name, member) {
+        const slot = scopes[scope].locals.get(name);
+        if (!spread.has(slot)) return -1;
+        const position = spread.get(slot).indexOf(member);
+        if (position < 0) throw new Error('No slot holds ' + name + '.' + member + '.');
+        return slot.index + position;
+      },
+      // One slot counts the turns of every loop in the function. has_turns says whether it has any.
+      turn_slot() {
+        if (turnSlot < 0) turnSlot = paramCount + localTypes.push('Int') - 1;
+        return turnSlot;
+      },
+      has_turns: () => turnSlot >= 0,
+      made_case: handle => Boolean(heap) && made(nodes[handle])?.tag >= 0,
+      scope_forget(scope, name) {
+        scopes[scope].locals.delete(name);
+        return true;
+      },
+      // A constructor needs its slots only until its value is built, so every use of it can share them.
+      maker_slots(index) {
+        if (!makerSlots.has(index)) {
+          makerSlots.set(index, paramCount + localTypes.length);
+          localTypes.push(...entries[index].params.map(param => param.type), 'Int');
+        }
+        return makerSlots.get(index);
+      },
       frame_list: node => listIds.get(frameLists.get(nodes[node])) ?? -1,
       list_bind(scope, name, list) { scopes[scope].lists.set(name, list); return true; },
       list_lookup: (scope, name) => scopes[scope].lists.get(name),
@@ -135,6 +254,20 @@ function outputBridge(context) {
         const value = JSON.parse(token(nodes[handle]).value);
         const index = hosted.literals.indexOf(value);
         return index < 0 ? hosted.literals.push(value) - 1 : index;
+      },
+      literal_address(handle) {
+        const value = JSON.parse(token(nodes[handle]).value);
+        if (!literalAddresses.has(value)) {
+          const text = encoder.encode(value);
+          const address = literalStart + literalData.length;
+          for (const part of [text.length, address + 16, 0, 0]) {
+            for (let shift = 0; shift < 32; shift += 8) literalData.push(part >>> shift & 255);
+          }
+          for (const part of text) literalData.push(part);
+          while (literalData.length < align(literalData.length)) literalData.push(0);
+          literalAddresses.set(value, address);
+        }
+        return literalAddresses.get(value);
       },
       literal_int(handle) {
         const value = token(nodes[handle]);

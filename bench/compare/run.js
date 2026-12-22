@@ -41,9 +41,10 @@ const servers = {
 };
 const tests = {
   'Quick call, 100 clients': { route: 'request', body: '[{"x":1,"y":2}]', want: '{"case":"move","value":{"x":2,"y":2}}', clients: 100 },
-  // Go and Node can skip making these records, because nothing keeps them. Flint can't yet.
+  // Go and Node can skip making these records, because nothing keeps them. Flint does too.
   'Make 100,000 records, 12 clients': { route: 'records', body: '[100000]', want: '704782704', clients: 12 },
   'Read 1,000 items 100 times, 12 clients': { route: 'walk', body: '[100]', want: '99900000', clients: 12 },
+  'Join and compare 10,000 strings, 12 clients': { route: 'words', body: '[10000]', want: '1', clients: 12 },
   '1,000 clients, each call waits 50 ms': { route: 'wait', body: '[50]', want: 'true', clients: 1000, pause: '10ms' },
   '1,000 clients, each call asks a 50 ms service': { route: 'fetch', body: '[7]', want: '"lamp"', clients: 1000, pause: '10ms' },
   '500 clients, two 50 ms requests at once': { route: 'fetch_two', body: '[7]', want: '"lamp lamp"', clients: 500, pause: '10ms' },

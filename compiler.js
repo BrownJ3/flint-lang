@@ -896,7 +896,7 @@ const Flint = (() => {
     const builtins = [];
     const layouts = host && memory ? new Map() : null;
     // Tests pass memory: { start } to begin near the end of a page, so growth happens at awkward moments.
-    const heap = layouts && { start: Math.ceil(Math.max(offset, memory.start ?? 8) / 8) * 8, pages: Math.ceil(offset / 65536) + 1024 };
+    const heap = layouts && { literals: Math.ceil(Math.max(offset, 8) / 8) * 8, start: Math.ceil(Math.max(offset, memory.start ?? 8) / 8) * 8, pages: Math.ceil(offset / 65536) + 4096 };
     function layOut(fields, first) {
       let size = first;
       const placed = fields.map(field => {
@@ -983,14 +983,16 @@ const Flint = (() => {
       for (const [name, result] of [['trim', 'String'], ['length', 'Int']]) {
         declare(name, addImport('flint', name, stringParam, result, { kind: name }), { line: 1, column: 1 });
       }
-      declare('int_text', addImport('flint', 'int_text', [{ type: 'Int' }], 'String',
-        { kind: 'int_text' }), { line: 1, column: 1 });
-      hosted.concat = addImport('flint', 'concat', [...stringParam, ...stringParam], 'String', { kind: 'concat' });
+      const text = (name, params, result) => layouts ? addBuiltin('flint:' + name, params, result, { work: name })
+        : addImport('flint', name, params, result, { kind: name });
+      declare('int_text', text('int_text', [{ type: 'Int' }], 'String'), { line: 1, column: 1 });
+      hosted.concat = text('concat', [...stringParam, ...stringParam], 'String');
+      if (layouts) hosted.equal = text('equal', [...stringParam, ...stringParam], 'Bool');
       for (const type of arrays.keys()) {
         useArray(type, 'count');
         useArray(type, 'at');
       }
-      hosted.literal = addImport('flint', 'literal', [{ type: 'Int' }], 'String', { kind: 'literal' });
+      if (!layouts) hosted.literal = addImport('flint', 'literal', [{ type: 'Int' }], 'String', { kind: 'literal' });
       // With checks, every loop and function counts down and calls this at zero, so the host can stop a call that runs too long.
       if (layouts && memory.checks) heap.check = addImport('flint', 'check', [], 'Int', { kind: 'check' }).index;
       if (layouts) hosted.allocate = addBuiltin('flint:allocate', [{ type: 'Int' }], 'Int', { work: 'allocate' });

@@ -77,6 +77,16 @@ func walk(rounds int32) int32 {
 	return total
 }
 
+func words(rounds int32) int32 {
+	var total int32
+	for i := range rounds {
+		if "item "+strconv.Itoa(int(i)) == "item 7" {
+			total++
+		}
+	}
+	return total
+}
+
 type item struct {
 	ID    int32    `json:"id"`
 	Name  string   `json:"name"`
@@ -113,6 +123,7 @@ func main() {
 	http.HandleFunc("POST /rpc/request", handle(func(p point) any { return move(p) }))
 	http.HandleFunc("POST /rpc/records", handle(func(rounds int32) any { return records(rounds) }))
 	http.HandleFunc("POST /rpc/walk", handle(func(rounds int32) any { return walk(rounds) }))
+	http.HandleFunc("POST /rpc/words", handle(func(rounds int32) any { return words(rounds) }))
 	http.HandleFunc("POST /rpc/wait", handle(func(ms int32) any {
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 		return true

@@ -44,6 +44,12 @@ func programCount(t *testing.T, usual int) int {
 	return count
 }
 
+// The Go engine has no TextDecoder, and only this test runs the browser's code there.
+const decoder = `var TextDecoder = class { decode(bytes) {
+	return decodeURIComponent(Array.from(bytes, byte => '%' + byte.toString(16).padStart(2, '0')).join(''));
+} };
+`
+
 func compareGenerated(t *testing.T, script string, seed int) {
 	var expected []any
 	for _, memory := range []bool{false, true} {
@@ -70,7 +76,7 @@ func compareGenerated(t *testing.T, script string, seed int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		output, err = vm.eval(`(() => {
+		output, err = vm.eval(decoder + `(() => {
 			const image = ` + string(app.image) + `;
 			const map = value => new Map(Object.entries(value));
 			const signatures = map(image.signatures);
@@ -152,7 +158,7 @@ server fn fill(rows: Int) -> Row {
 	call := func(rows string) (rpcReply, error) {
 		return workers.call(t.Context(), "fill", []json.RawMessage{json.RawMessage(rows)})
 	}
-	if reply, err := call("4000000"); err != nil || string(reply.Result) != `{"number":4000000,"ratio":0.25}` {
+	if reply, err := call("15000000"); err != nil || string(reply.Result) != `{"number":15000000,"ratio":0.25}` {
 		t.Fatalf("call under the limit returned %s, %v", reply.Result, err)
 	}
 	if _, err := call("1000000000"); !errors.Is(err, errCallMemory) {

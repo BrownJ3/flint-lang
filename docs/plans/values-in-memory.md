@@ -1,11 +1,36 @@
 # Plan: keep Flint's data in WebAssembly memory
 
-Status: steps 1 to 3 are built on the `feature/lists` branch. The server uses the new path by default, because it lets thousands of calls wait at once and its targets for lists and records are met. Strings are still held outside on both sides. The browser stays on the old path until its empty call is faster. The two sides only exchange JSON, so they can differ.
+Status: steps 1 to 4 are built, with strings and loops that reuse space on `feature/faster-values`. The server uses the new path by default, and all its targets are met. The browser stays on the old path until its empty call and page loading are faster. The two sides only exchange JSON, so they can differ.
 
 - `FLINT_VALUES=memory` also uses the new path in the browser.
 - `FLINT_VALUES=outside` uses the old path everywhere.
 
-## Results so far
+## Strings and loops, 2026-12-22
+
+From `bench/run` on an Apple M2 Pro, in milliseconds. Before is optional values on `feature/optionals`.
+
+| Work, values in memory | Browser before | Browser now | Server before | Server now |
+| --- | --- | --- | --- | --- |
+| Make and read 100,000 records | 0.55 | 0.09 | 0.60 | 0.08 |
+| Walk 100,000 records in a list | 0.10 | 0.11 | 0.23 | 0.17 |
+| Join and compare 100,000 strings | 66 | 1.8 | 52 | 2.4 |
+| Load 500 issues, without drawing | 3.3 | 4.9 | | |
+
+**Loading the issues page got about 45% slower** on this path, because the page now copies text into WebAssembly memory and back out to draw it. That misses the target, so this path stays off in browsers. The path browsers use by default is unchanged, at about 3.4 ms.
+
+**Strings.** A string is its length in bytes, the address of its UTF-8 text, and the buffer it can grow in, if any. Literals are placed before the heap when the app is compiled, so each call starts with its own copy of them. Past the first 64 KB, that copy counts toward the server's memory limit. Joining, comparing, and turning a number into text are written by `compiler/wasm.fl`. `trim` and `length` still ask the host, which reads the text from memory.
+
+**Loops reuse space.** Values never change, so what one turn of a loop makes can outlive the turn only through a variable from outside the loop. When the body assigns no such variable, apart from Ints, Floats, and Bools, each turn moves the end of the heap back to where it started. This needs no garbage collector. A call's memory goes to another call later, so the module also records the furthest it ever reached, and the server clears up to there.
+
+**Records that never leave are never made.** When a name only ever holds a record made right there, and the code only reads its fields, nothing can tell whether the record exists. Its fields then live in local slots. A `match` on a case made right there runs that case directly, with no choice made. A record that is returned, stored, or passed to a function is made as before, and so is everything in a function that would need more than 1,000 such slots.
+
+**Loops count turns in a slot.** Each function counts its loop turns locally and takes 64 steps at a time from the deadline countdown, so most turns never touch the shared count. The slot lasts for the whole function, so short loops inside other loops still add up. A function with loops pays for its first 64 turns when it starts.
+
+**Copying counts as work.** Reused space means a loop can copy a large value forever without running out of memory, so every 256 bytes of text copied or compared, and every 256 list items copied, counts as one step toward the deadline check.
+
+**The limit is now 256 MB for each call,** up from 64 MB, because text used to have its own 256 MB outside.
+
+## Results for steps 1 to 3
 
 From `bench/run` on an Apple M2 Pro, in milliseconds. Each figure is the middle of three runs. Records, choices, and lists are in memory. Strings are not yet.
 
@@ -70,15 +95,15 @@ Flint also has an easier job than most languages. Values never change, and none 
 | Record | One slot per field: 4 bytes, or 8 for Float |
 | Choice | Case number, then the payload |
 | List | Length and a pointer to its items. The items start with how many are used and how many fit, so lists built by appending can share them |
-| String | Byte length, then UTF-8 text |
+| String | Byte length, the address of its UTF-8 text, and the buffer it can grow in or 0 |
 
 Address 0 means the empty list now and `none` later. The 8 bytes there always stay zero, so counting an empty list needs no special case. Optionals then need no extra machinery.
 
 **Allocation.** A counter moves forward, and memory grows when needed. Every call gets a fresh instance, so one request can never see another's data. That includes browser calls paused on a server response.
 
-**A memory limit.** Each call gets a fixed maximum, starting at 64 MB, and fails with a clear message beyond it. There is no such limit today.
+**A memory limit.** Each call gets a fixed maximum, 256 MB since strings moved in, and fails with a clear message beyond it. There is no such limit today.
 
-**Written in Flint.** The list functions are written out by the Flint compiler stage, `compiler/wasm.fl`. Join, compare, trim, and length become a small Flint library compiled into each app. It needs a few raw memory operations that app code cannot use.
+**Written in Flint.** The list functions are written out by the Flint compiler stage, `compiler/wasm.fl`. So are joining, comparing, and number to text.
 
 **What stays outside.** The page, network, storage, clock, and random IDs. Go and JavaScript keep one job: check a value and copy it in or out. Requests are still fully checked before Flint code runs.
 
@@ -93,7 +118,7 @@ Build the new path beside the old one, behind a compiler option, and switch once
 1. **Benchmarks.** (Built.) Add the programs above to the repo, plus loading the issues page with 500 issues and calls per second with 100 clients. `bench/run` prints the table. The page figure leaves out drawing, and the client figure leaves out HTTP.
 2. **Memory and records.** (Built.) Allocation, the limit, records, and choices. Done when programs that use only numbers, records, and choices match the old path.
 3. **Lists.** (Built.) Literals, `for`, append, count, and index. Done when `tests/fixtures/lists.json` passes on both sides.
-4. **Strings.** Literals, join, compare, trim, length, and number to text. Done when results match for emoji, accents, every kind of whitespace, and empty text.
+4. **Strings.** (Built.) Literals, join, compare, trim, length, and number to text. Done when results match for emoji, accents, every kind of whitespace, and empty text.
 5. **In and out.** Requests, storage, page calls, and async server calls. Done when every app and test passes on the new path.
 6. **Switch.** Make it the default and keep the old path as an option for one release. Done when the targets below are met.
 7. **Move the compiler, then delete the old path.** Done when the compiler still rebuilds itself to identical output.
@@ -120,7 +145,7 @@ If the targets are missed, the old path stays the default and we look at why.
 
 - **Page code could get slower.** It makes many small calls with text, and each now needs converting. The issues page benchmark is there to catch this.
 - **A wrong address corrupts data quietly.** The old path catches bad values by type. Comparing both paths is the main protection.
-- **Long calls keep all their temporary values.** Joining a long string piece by piece in a loop uses far more memory than the result. The limit makes it fail safely, and a text builder may be needed later.
+- **Some calls still keep all their temporary values.** A loop that builds a list or a text can't reuse space. The limit makes it fail safely.
 - **Broken text.** JavaScript allows half of an emoji; UTF-8 does not. It becomes the standard replacement character.
 
 ## Left out

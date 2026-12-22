@@ -27,10 +27,17 @@ function walk(rounds) {
   return total;
 }
 
+function words(rounds) {
+  let total = 0;
+  for (let i = 0; i < rounds; i++) if ('item ' + i === 'item 7') total = (total + 1) | 0;
+  return total;
+}
+
 const functions = {
   '/rpc/request': [isPoint, p => p.x < 0 ? { case: 'stop', value: true } : { case: 'move', value: { x: (p.x + 1) | 0, y: p.y } }],
   '/rpc/records': [int, records],
   '/rpc/walk': [int, walk],
+  '/rpc/words': [int, words],
   '/rpc/wait': [int, async ms => { await sleep(ms); return true; }],
   '/rpc/fetch': [int, itemName],
   '/rpc/fetch_two': [int, async id => (await Promise.all([itemName(id), itemName(id)])).join(' ')]

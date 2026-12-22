@@ -2,6 +2,21 @@
 
 `node bench/compare/run.js [runs] [server name] [test name]` runs the same server calls on each and prints a table. It needs Go, Node 24, and Elixir. The first run downloads the Elixir web server, Bandit, into a temporary folder. A full run of three passes takes about ten minutes.
 
+## Results, 2026-12-22
+
+The middle of three passes on an Apple M2 Pro, plugged in, after strings moved into memory, loops began reusing space, and records that never leave a function stopped being made. Each server had 6 cores and the client had 4. Higher is better.
+
+| Calls a second | Flint before | Flint now | Elixir | Go | Node, 6 processes | Node, 1 process |
+| --- | --- | --- | --- | --- | --- | --- |
+| Quick call, 100 clients | 144,000 | 143,000 | 142,000 | 153,000 | 167,000 | 64,600 |
+| Join and compare 10,000 strings, 12 clients | | 20,300 | 13,700 | 17,600 | 49,900 | 11,000 |
+| Read a 1,000-item list 100 times, 12 clients | 20,300 | 25,600 | 9,400 | 50,500 | 23,700 | 4,800 |
+| Make 100,000 records, 12 clients | 8,760 | 47,600 | 14,200 | 58,900 | 58,900 | 12,500 |
+
+Quick calls and the waiting test were measured before the last of those changes, which doesn't affect them.
+
+With 10,000 calls waiting 1 s, all of them answer 10,000 calls a second, in one pass each. Memory then was 1,007 MB for Flint, 549 MB for Elixir, 377 MB for Go, and 1,016 MB for Node with 6 processes.
+
 ## Results, 2026-12-21
 
 The middle of three passes on an Apple M2 Pro, on battery. Each server had 6 cores and the client had 4. Higher is better, except for memory.
@@ -33,5 +48,6 @@ Go's and Elixir's clients keep few connections open by default, so both are set 
 
 - **Waiting calls are level.** The delay sets the most any server can do: 20,000 and 10,000 calls a second.
 - **Quick calls are close to the client's limit.** It used 3 of its 4 cores for every server except single-process Node, so small differences here mean little.
-- **Go and Node can skip making the records,** because nothing keeps them. Elixir's compiler may skip part of the work too. Flint makes them all.
+- **Node joins text lazily,** and none of these results are kept, so it may skip some of the copying.
+- **Go and Node can skip making the records,** because nothing keeps them. Elixir's compiler may skip part of the work too. Flint skips them as well since 2026-12-22, and made them all before that.
 - These are small calls on one laptop. They don't cover databases, large requests, or many-core servers.
