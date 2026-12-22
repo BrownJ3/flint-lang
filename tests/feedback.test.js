@@ -20,6 +20,7 @@ function serverBindings(overrides = {}) {
     utc_now: () => '2026-12-19T00:00:00Z',
     storage_write: () => true,
     storage_exists: () => false,
+    storage_delete: () => false,
     storage_list: () => [],
     ...overrides
   };
@@ -144,6 +145,7 @@ test('saved sessions cross the typed array boundary and Flint renders them in or
   ];
   const server = Hosted.load(source, Flint, serverBindings({
     storage_list: () => rows,
+    storage_delete: () => false,
     storage_write() { throw new Error('Unexpected write.'); }
   }));
   const browser = Hosted.load(interfaceSource + '\n' + browserSource, Flint, {

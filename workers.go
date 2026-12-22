@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -32,6 +33,11 @@ type requestWorkers struct {
 	cpu     chan struct{}
 	tickets chan struct{}
 	files   chan struct{}
+	// long has one place for each execution slot. A call that has used its first turn needs one to go on.
+	long chan struct{}
+	// waiting counts the calls that want an execution slot and don't have one.
+	waiting  atomic.Int64
+	visitors visitors
 	// admission is held while adding tickets. Finished calls remove theirs without it.
 	admission sync.Mutex
 	// Starting and ending a call takes a lock on its runtime. With one runtime for all of them, calls
@@ -51,9 +57,16 @@ func startRequestWorkers(backend *storage, image json.RawMessage, count int) (*r
 	pool := &requestWorkers{
 		cpu:      make(chan struct{}, count),
 		files:    make(chan struct{}, maxFileOperations),
+		long:     make(chan struct{}, count),
 		backend:  backend,
 		services: newServiceClient(os.Getenv("FLINT_HTTP_ALLOW")),
 	}
+	pool.visitors.header = strings.TrimSpace(os.Getenv("FLINT_VISITOR_HEADER"))
+	limit, err := memoryLimit(os.Getenv("FLINT_MEMORY"))
+	if err != nil {
+		return nil, err
+	}
+	pool.memory.limit = limit
 	if err := json.Unmarshal(image, &pool.program); err != nil {
 		return nil, err
 	}
@@ -132,6 +145,8 @@ func (pool *requestWorkers) firstSlot(ctx context.Context) error {
 		return nil
 	default:
 	}
+	pool.waiting.Add(1)
+	defer pool.waiting.Add(-1)
 	queued, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	select {
@@ -146,18 +161,72 @@ func (pool *requestWorkers) firstSlot(ctx context.Context) error {
 	}
 }
 
+// A call that computes for longer than this lets others have a turn.
+const turnTime = 10 * time.Millisecond
+
+// pause gives up a call's execution slot while something else does the work, and resume takes one again.
+func (pool *requestWorkers) pause(ctx context.Context) {
+	if call, _ := ctx.Value(callContextKey{}).(*serverCall); call != nil {
+		call.endTurns()
+	}
+	<-pool.cpu
+}
+
+func (pool *requestWorkers) resume(ctx context.Context) {
+	select {
+	case pool.cpu <- struct{}{}:
+	default:
+		pool.waiting.Add(1)
+		pool.cpu <- struct{}{}
+		pool.waiting.Add(-1)
+	}
+	if call, _ := ctx.Value(callContextKey{}).(*serverCall); call != nil {
+		call.turn = time.Now()
+	}
+}
+
+// takeTurns lets other calls run when this one has computed for a while. Calls past their first turn also
+// share the places in long, so a new call waits behind at most one turn of each slot, however many long
+// calls there are. A call always has its execution slot again when this returns.
+func (call *serverCall) takeTurns(ctx context.Context) error {
+	pool := call.pool
+	// A group of saves holds up every other save, so it isn't made to wait.
+	if pool.waiting.Load() == 0 || call.group != nil || time.Since(call.turn) < turnTime {
+		return nil
+	}
+	call.endTurns()
+	<-pool.cpu
+	pool.waiting.Add(1)
+	defer pool.waiting.Add(-1)
+	select {
+	case pool.long <- struct{}{}:
+		call.long = true
+	case <-ctx.Done():
+	}
+	pool.cpu <- struct{}{}
+	call.turn = time.Now()
+	return ctx.Err()
+}
+
+func (call *serverCall) endTurns() {
+	if call.long {
+		<-call.pool.long
+		call.long = false
+	}
+}
+
 // waitFor frees the call's execution slot until a service answers.
 func (pool *requestWorkers) waitFor(ctx context.Context, binding wasmImport, args []json.RawMessage) serviceResult {
-	<-pool.cpu
-	defer func() { pool.cpu <- struct{}{} }()
+	pool.pause(ctx)
+	defer pool.resume(ctx)
 	return pool.request(ctx, binding, args)
 }
 
 // The Wasm stack stays on the request goroutine. Disk I/O frees its execution
 // slot and the goroutine reacquires a slot before returning to Wasm.
 func (pool *requestWorkers) storageIO(ctx context.Context, operation string, args []json.RawMessage) (any, error) {
-	<-pool.cpu
-	defer func() { pool.cpu <- struct{}{} }()
+	pool.pause(ctx)
+	defer pool.resume(ctx)
 	if strings.HasPrefix(operation, "storage_") {
 		select {
 		case pool.files <- struct{}{}:

@@ -48,18 +48,29 @@ test('the list fixtures give the same results in memory', () => {
 
 test('generated programs give the same results with values outside and inside memory', () => {
   const programs = Number(process.env.FLINT_PROGRAMS ?? 60);
-  let calls = 0;
+  let calls = 0, overflows = 0;
   for (let index = 0; index < programs; index++) {
     const program = generateProgram(index);
     const before = hosted.load(program.source, compiler);
     // Start up to 800 bytes before the end of a page, so memory grows partway through the work.
     const after = hosted.load(program.source, compiler, {}, { memory: { start: 65536 - 8 * (index % 100 + 1) } });
+    // Many of these programs make numbers that don't fit, and both ways must stop at the same one.
+    const outcome = (app, name, args) => {
+      try {
+        return app.run(name, ...args);
+      } catch (error) {
+        if (!/whole number/.test(error.message)) throw error;
+        overflows++;
+        return 'overflow';
+      }
+    };
     for (const [name, args] of program.calls) {
-      assert.deepEqual(after.run(name, ...args), before.run(name, ...args), 'program ' + index + ' ' + name + JSON.stringify(args));
+      assert.deepEqual(outcome(after, name, args), outcome(before, name, args), 'program ' + index + ' ' + name + JSON.stringify(args));
       calls++;
     }
   }
   assert(calls > 0 && calls === programs * 15);
+  assert(overflows < calls, 'most calls finish');
 });
 
 const growth = `type Link { value: Int
@@ -598,5 +609,116 @@ test('records held side by side in a list match records held by address', () => 
   for (const start of [8, 65400, 65520]) {
     const app = hosted.load(rows, compiler, {}, { memory: { start } });
     for (const [name, ...args] of calls) assert.deepEqual(app.run(name, ...args), outside.run(name, ...args), name + ' from ' + start);
+  }
+});
+
+test('a whole number that does not fit stops the call instead of changing its sign', () => {
+  const source = `fn add(a: Int, b: Int) -> Int { a + b }
+fn take(a: Int, b: Int) -> Int { a - b }
+fn times(a: Int, b: Int) -> Int { a * b }
+fn next(a: Int) -> Int { a + 1 }
+fn previous(a: Int) -> Int { a - 1 }
+fn flip(a: Int) -> Int { -a }
+fn share(a: Int, b: Int) -> Int { a / b }`;
+  const most = 2147483647, least = -2147483648;
+  const numbers = [0, 1, -1, 2, -2, 46340, 46341, -46341, 65536, 1073741824, -1073741824, most, least, most - 1, least + 1];
+  const right = { add: (a, b) => a + b, take: (a, b) => a - b, times: (a, b) => a * b };
+  for (const app of [hosted.load(source, compiler), inMemory(source)]) {
+    const check = (name, args, value) => {
+      if (value >= least && value <= most) assert.equal(app.run(name, ...args), value + 0, name + args);
+      else assert.throws(() => app.run(name, ...args), /A whole number went past/, name + args);
+    };
+    for (const a of numbers) {
+      for (const b of numbers) for (const [name, work] of Object.entries(right)) check(name, [a, b], work(a, b));
+      check('next', [a], a + 1);
+      check('previous', [a], a - 1);
+      check('flip', [a], 0 - a);
+    }
+    check('share', [least, -1], 2147483648);
+  }
+});
+
+test('a sum may pass the limit partway, and is right at the end or stops', () => {
+  const forms = ['a + b - c', 'a - b - c', 'a * b + c', 'a * b - c * a', 'a * b + b * c', 'a * b * c', 'a * b * c - a', 'a - (b - c * 3) * 2',
+    '-(a + b) + c', 'a * a + b * b + c * c', '(a + b) * (b + c)', '(a * b + c) / 7 + a', '-(a * b)', 'a + 2147483647 - b', 'a * 65536 * 65536 + b'];
+  const source = forms.map((form, index) => 'fn f' + index + '(a: Int, b: Int, c: Int) -> Int { ' + form + ' }').join('\n');
+  const most = 2147483647n, least = -2147483648n;
+  const numbers = [0, 1, -1, 3, -46341, 65536, 1073741824, 2147483647, -2147483648];
+  // The right answer when every part fits, and otherwise the parts that might be checked on the way.
+  const exact = forms.map(form => new Function('a', 'b', 'c', 'return ' + form.replace(/\d+/g, '$&n')));
+  let finished = 0;
+  for (const app of [hosted.load(source, compiler), inMemory(source)]) {
+    for (const a of numbers) for (const b of numbers) for (const c of numbers) forms.forEach((form, index) => {
+      const right = exact[index](BigInt(a), BigInt(b), BigInt(c));
+      let result;
+      try {
+        result = app.run('f' + index, a, b, c);
+      } catch (error) {
+        assert.match(error.message, /A whole number went past/);
+        // Only these forms have parts that are checked before the end.
+        if (![5, 6, 7, 8, 9, 10, 11, 14].includes(index)) assert(right > most || right < least, form + ' ' + [a, b, c]);
+        return;
+      }
+      assert.equal(BigInt(result), right, form + ' ' + [a, b, c]);
+      finished++;
+    });
+  }
+  assert(finished > 2000);
+});
+
+test('loop counters stop at the limit unless the loop itself keeps them below it', () => {
+  const source = `fn bounded(from: Int, limit: Int) -> Int {
+  var i = from
+  while i < limit { i = i + 1 }
+  i
+}
+fn down(from: Int, limit: Int) -> Int {
+  var i = from
+  while i > limit { i = i - 1 }
+  i
+}
+fn twice(from: Int) -> Int {
+  var i = from
+  while i < 2147483647 {
+    i = i + 1
+    i = i + 1
+  }
+  i
+}
+fn inner(from: Int) -> Int {
+  var i = from
+  while i < 2147483647 {
+    var j = 0
+    while j < 3 {
+      i = i + 1
+      j = j + 1
+    }
+  }
+  i
+}
+fn upTo(from: Int) -> Int {
+  var i = from
+  while i <= 2147483647 { i = i + 1 }
+  i
+}
+fn wrongWay(from: Int) -> Int {
+  var i = from
+  while i < 0 { i = i - 1 }
+  i
+}
+fn eitherWay(from: Int) -> Int {
+  var i = from
+  while i < 2147483647 or i > 5 { i = i + 1 }
+  i
+}`.replaceAll('upTo', 'up_to').replaceAll('wrongWay', 'wrong_way').replaceAll('eitherWay', 'either_way');
+  const most = 2147483647, least = -2147483648;
+  for (const app of [hosted.load(source, compiler), inMemory(source)]) {
+    assert.equal(app.run('bounded', most - 5, most), most);
+    assert.equal(app.run('down', least + 5, least), least);
+    assert.throws(() => app.run('twice', most - 5), /whole number/);
+    assert.throws(() => app.run('inner', most - 5), /whole number/);
+    assert.throws(() => app.run('up_to', most - 5), /whole number/);
+    assert.throws(() => app.run('wrong_way', least + 5), /whole number/);
+    assert.throws(() => app.run('either_way', most - 5), /whole number/);
   }
 });

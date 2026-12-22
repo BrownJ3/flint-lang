@@ -712,7 +712,7 @@ const Flint = (() => {
     return sized([...vector(locals), ...value.code, 0x0b]);
   }
 
-  function compileGame(source, { host = false, target = 'server', memory = false, library = {}, tokenize = lex, makeExpressionParser, parseProgram, checkProgram, emitModule } = {}) {
+  function compileGame(source, { host = false, target = 'server', memory = false, wraps = false, library = {}, tokenize = lex, makeExpressionParser, parseProgram, checkProgram, emitModule } = {}) {
     const parseSource = text => {
       const tokens = tokenize(text);
       return parseProgram ? parseProgram(tokens) : parse(tokens, makeExpressionParser);
@@ -1091,7 +1091,9 @@ const Flint = (() => {
     builtins.forEach((fn, index) => { fn.index = imports.length + index; });
     functions.forEach((fn, index) => { signatures.get(fn.token.value).index = imports.length + builtins.length + index; });
     if (emitModule) {
-      const bytes = emitModule({ functions, imports, builtins, heap, signatures, hosted, frameLists, gameLists, checkedTypes, propagations: checked?.propagations, offset });
+      // Apps stop when a whole number doesn't fit. Games keep the plain, faster arithmetic, and so does the
+      // starter compiler, so the tests that compare its output byte for byte ask for wraps.
+      const bytes = emitModule({ functions, imports, builtins, heap, signatures, hosted, frameLists, gameLists, checkedTypes, propagations: checked?.propagations, offset, checksNumbers: host && !wraps });
       return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, layouts, formRecord: formBinding?.record, sqlite: seen.has('sqlite'), literals: hosted?.literals ?? [] };
     }
     const encoder = new TextEncoder();

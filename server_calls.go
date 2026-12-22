@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
@@ -65,6 +66,8 @@ type serverImage struct {
 	Layouts     map[string]wasmLayout
 	Imports     []wasmImport
 	Literals    []string
+	// Lines says where each of the app's own functions starts in server.fl.
+	Lines map[string]int
 }
 
 type rpcReply struct {
@@ -90,6 +93,12 @@ type serverCall struct {
 	tickets []serviceTicket
 	// tails holds the buffer that each long joined string starts, up to the newest string in it.
 	tails map[*byte][]byte
+	// turn is when this call last got an execution slot, and long says it holds a place in pool.long.
+	turn time.Time
+	long bool
+	// group is set between sqlite_begin and sqlite_commit.
+	group   *saveGroup
+	visitor *visitor
 }
 
 // callFailure is an expected failure while copying values. It ends the call with an ordinary error.
@@ -105,6 +114,9 @@ var (
 	// The call never started, so it's safe to try again.
 	errNoStartMemory = fmt.Errorf("a call could not start: %w", errServerMemory)
 	errValueSize     = errors.New("a Flint value is too large to send or store")
+	errOverflow      = errors.New("a whole number went past the largest or smallest Int, 2,147,483,647 or -2,147,483,648")
+	errNotFinite     = errors.New("a Float that is infinite or not a number can't be sent or stored")
+	errGroupWaits    = errors.New("call sqlite_commit or sqlite_rollback before waiting for a service, because other saves wait for this one")
 )
 
 type callContextKey struct{}
@@ -168,7 +180,8 @@ func serverBinding(operation string) bool {
 	switch operation {
 	case "wait_ms", "http_get", "http_post", "http_send", "url_encode", "secret", "record_from_json", "record_to_json",
 		"new_id", "utc_now", "storage_exists", "storage_write", "storage_list",
-		"sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_params", "sqlite_bind", "sqlite_get", "sqlite_find", "sqlite_update":
+		"sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_params", "sqlite_bind", "sqlite_get", "sqlite_find", "sqlite_update",
+		"sqlite_delete", "sqlite_begin", "sqlite_commit", "sqlite_rollback", "storage_delete":
 		return true
 	default:
 		return false
@@ -193,13 +206,23 @@ func (pool *requestWorkers) invoke(ctx context.Context, name string, args []json
 		values[i] = checked
 	}
 
-	call := &serverCall{pool: pool, strings: make(map[string]uint64)}
-	defer func() { pool.memory.held.Add(-call.charged) }()
+	call := &serverCall{pool: pool, strings: make(map[string]uint64), turn: time.Now(), visitor: visitorFrom(ctx)}
+	defer func() {
+		pool.memory.held.Add(-call.charged)
+		call.visitor.give(call.charged)
+		call.endTurns()
+		if call.group != nil {
+			pool.backend.db.endGroup(call, false)
+			if failed == nil {
+				reply, failed = rpcReply{}, errUnfinishedGroup
+			}
+		}
+	}()
 	ctx = context.WithValue(ctx, callContextKey{}, call)
 	setup, memory := ctx, (*pooledMemory)(nil)
 	if pool.program.Layouts != nil {
 		var allocator experimental.MemoryAllocator
-		memory, allocator = pool.memory.forCall()
+		memory, allocator = pool.memory.forCall(call.visitor)
 		setup = experimental.WithMemoryAllocator(ctx, allocator)
 		if !memory.take(pool.startSize) {
 			return rpcReply{}, errNoStartMemory
@@ -221,7 +244,7 @@ func (pool *requestWorkers) invoke(ctx context.Context, name string, args []json
 		instance.Close(ctx)
 	}()
 	call.module = instance
-	explain := func(err error) error {
+	reason := func(err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -235,10 +258,18 @@ func (pool *requestWorkers) invoke(ctx context.Context, name string, args []json
 				return errCallMemory
 			case 2:
 				return errArrayIndex
+			case 3:
+				return errOverflow
 			}
+		}
+		// With values outside memory there is no such global, and only a number that doesn't fit stops here.
+		if text := err.Error(); strings.HasPrefix(text, "wasm error: integer overflow") ||
+			(pool.program.Layouts == nil && strings.HasPrefix(text, "wasm error: unreachable")) {
+			return errOverflow
 		}
 		return err
 	}
+	explain := func(err error) error { return pool.program.locate(reason(err), err) }
 	defer func() {
 		switch problem := recover().(type) {
 		case nil:
@@ -369,6 +400,43 @@ func absent(fields []wasmParam, record map[string]any) int {
 	return count
 }
 
+// callError adds the place in the app's code to a failure.
+type callError struct {
+	cause error
+	text  string
+}
+
+func (err callError) Error() string { return err.text }
+func (err callError) Unwrap() error { return err.cause }
+
+// locate says which of the app's functions was running. The engine lists them in its error, newest first,
+// after its own description.
+func (image *serverImage) locate(cause, trace error) error {
+	// The engine's own part comes last. The error before it can quote what a visitor sent.
+	const heading = "\nwasm stack trace:"
+	text := trace.Error()
+	end := strings.LastIndex(text, heading)
+	if end < 0 {
+		return cause
+	}
+	text, frames := text[:end], text[end+len(heading):]
+	if cause == trace {
+		text = strings.TrimSuffix(strings.TrimPrefix(text, "wasm error: "), " (recovered by wazero)")
+	} else {
+		text = cause.Error()
+	}
+	// A long error is cut here, so the log still has room for the place.
+	text = shorten(text, 2000)
+	for _, frame := range strings.Split(frames, "\n") {
+		name, _, _ := strings.Cut(strings.TrimSpace(frame), "(")
+		name = name[strings.LastIndexByte(name, '.')+1:]
+		if line, ok := image.Lines[name]; ok {
+			return callError{cause, fmt.Sprintf("%s, in %s (server.fl:%d)", text, name, line)}
+		}
+	}
+	return callError{cause, text}
+}
+
 // allocate moves the end of the heap itself while there is room, because calling into the module is
 // slower. The module's own allocator handles growth and the limit.
 func (call *serverCall) allocate(ctx context.Context, size uint64) uint32 {
@@ -497,7 +565,13 @@ func (walk *valueWalk) copy(kind string, value any, depth int) any {
 		return walk.copy(present, value, depth)
 	}
 	switch kind {
-	case "Int", "Float", "Bool":
+	case "Float":
+		if number := value.(float64); math.IsInf(number, 0) || math.IsNaN(number) {
+			panic(callFailure{errNotFinite})
+		}
+		walk.count(64)
+		return value
+	case "Int", "Bool":
 		walk.count(64)
 		return value
 	case "String":
@@ -852,7 +926,11 @@ func (call *serverCall) settle() {
 		panic(callFailure{errCallText})
 	}
 	if more := held - freeText - call.charged; more > 0 {
+		if !call.visitor.charge(more, call.pool.memory.most()) {
+			panic(callFailure{errServerMemory})
+		}
 		if !call.pool.memory.charge(more) {
+			call.visitor.give(more)
 			panic(callFailure{errServerMemory})
 		}
 		call.charged += more
@@ -900,8 +978,11 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 	}
 	switch binding.Kind {
 	case "check":
-		// Compiled code can't be paused, so this is also where the Go runtime gets its turn.
+		// Compiled code can't be paused, so this is also where other calls and the Go runtime get a turn.
 		if err := ctx.Err(); err != nil {
+			panic(callFailure{err})
+		}
+		if err := call.takeTurns(ctx); err != nil {
 			panic(callFailure{err})
 		}
 		call.measureStack()
@@ -972,6 +1053,9 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 				panic(err)
 			}
 		}
+		if call.group != nil && (binding.Kind == "start" || binding.waits()) {
+			panic(callFailure{errGroupWaits})
+		}
 		if binding.Kind == "start" {
 			return call.start(ctx, binding, raw)
 		}
@@ -979,7 +1063,9 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 			call.measureStack()
 			return call.receive(ctx, binding, call.pool.waitFor(ctx, binding, raw))
 		}
-		return call.place(ctx, binding.Result, call.external(ctx, binding, raw))
+		budget := &readBudget{pool: call.pool, visitor: call.visitor}
+		defer budget.release()
+		return call.place(ctx, binding.Result, call.external(context.WithValue(ctx, readBudgetKey{}, budget), binding, raw))
 	default:
 		panic("Unknown Flint import " + binding.Name)
 	}

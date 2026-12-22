@@ -13,7 +13,7 @@ The middle of three passes on an Apple M2 Pro, plugged in, after strings moved i
 | Read a 1,000-item list 100 times, 12 clients | 20,300 | 30,900 | 9,500 | 50,700 | 21,500 | 4,900 |
 | Make 100,000 records, 12 clients | 8,760 | 47,600 | 14,200 | 58,900 | 58,900 | 12,500 |
 
-Only the list row was measured after the last of those changes. Making records was measured again and came out the same.
+Whole numbers are now checked for overflow, which none of these numbers include. It makes the record and list tests about 25% slower and leaves quick calls the same. Go and Node don't check. Only the list row was measured after the last of the changes above. Making records was measured again and came out the same.
 
 With 10,000 calls waiting 1 s, all of them answer 10,000 calls a second, in one pass each. Memory then was 1,007 MB for Flint, 549 MB for Elixir, 377 MB for Go, and 1,016 MB for Node with 6 processes.
 

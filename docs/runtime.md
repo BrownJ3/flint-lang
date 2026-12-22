@@ -6,7 +6,42 @@ The runtime is one Go program with no C code. It runs the compiler with goja, a 
 
 The launcher builds `bin/flint` if it is missing. To rebuild it after changing the runtime, run `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/flint .`. The file runs on any computer with the same system and processor.
 
-Use `FLINT_PORT` to override the default port of 8787 and `FLINT_DATA_DIR` to override the app's `data/` directory. Only this computer can connect unless you set `FLINT_HOST`, such as `FLINT_HOST=0.0.0.0` in a container. Flint has no login support yet, so anyone who can reach that address can use the app. `flint dev` refuses `FLINT_HOST`, because its error messages can show private server code.
+Use `FLINT_PORT` to override the default port of 8787 and `FLINT_DATA_DIR` to override the app's `data/` directory. Only this computer can connect unless you set `FLINT_HOST`, such as `FLINT_HOST=0.0.0.0` in a container. Flint has no login support yet, so anyone who can reach that address can use the app. [Run an app on a server](#run-an-app-on-a-server) lists the other settings. `flint dev` refuses `FLINT_HOST`, because its error messages can show private server code.
+
+## Run an app on a server
+
+| Setting | What it does |
+| --- | --- |
+| `FLINT_SITE` | The app's own names, such as `app.example.com,www.example.com`. Other names get a 421 reply. Set it whenever the app has a name. |
+| `FLINT_VISITOR_HEADER` | The header where your proxy puts the visitor's address, such as `X-Forwarded-For`, `CF-Connecting-IP`, or `Fly-Client-IP`. Flint uses the last address in it. Set it only when every request comes through that proxy, because a visitor could otherwise invent an address. |
+| `FLINT_MEMORY` | The megabytes that all calls together may use, from 64. The default is 2048, or half of a container's memory limit when that is less. |
+| `FLINT_WORKERS` | How many calls compute at once, from 1 to 32. The default is one for each processor core, from 2 to 16. |
+
+**Names.** Without `FLINT_SITE`, an app that only this computer can reach answers to `localhost` and to plain addresses, so a proxy on the same computer that passes its own name along needs `FLINT_SITE`. With `FLINT_HOST` set and no `FLINT_SITE`, the app answers to any name, and another website could point its own name at it.
+
+**Other websites.** A page on another site can't call the app. The browser says where a request came from, and Flint refuses those with 403. Programs such as `curl` aren't affected. Without HTTPS, browsers don't say, so Flint compares names instead. If a proxy changes the name or drops the port, set `FLINT_SITE`.
+
+**Headers.** Pages can only run Flint's own scripts, and other sites can't show the app in a frame. Pictures, sound, and frames from other sites still work. Flint doesn't handle HTTPS, so put a proxy in front of it and add `Strict-Transport-Security` there.
+
+**Health.** `GET /healthz` replies `ok` without running any app code.
+
+**Stopping.** After SIGTERM or Ctrl+C, Flint takes no new connections and gives running calls up to ten seconds to finish. A second signal stops it at once.
+
+**Visitors.** One address may have 1,024 calls running or waiting, half of the memory for calls, and half of the database connections. More calls get a 429 reply. Requests from this computer have no such limit unless `FLINT_VISITOR_HEADER` names someone else. An IPv6 visitor is counted by network, because one phone or home has many addresses.
+
+**Failures.** Each failed call writes one line, and the visitor's error message holds the same request number:
+
+```
+2026/12/22 14:03:11 9f2c41d07ab3 save_order failed with 500 after 4 ms: Flint array index is out of bounds, in line_total (server.fl:42)
+```
+
+The line number is where that function starts. Line breaks in an error are written as `\n`, so visitors can't make up entries. Calls turned away because the server is full are counted and written at most once a second.
+
+## Back up an app
+
+`./flint backup my-app saved/monday` copies an app's saved data into a new folder while the app runs. A built app does the same with `./my-server backup saved/monday`. Both use `FLINT_DATA_DIR` if it's set. Flint checks the copy before giving the folder its name. Don't copy `app.sqlite3` yourself while the app runs, because the newest records can still be in a second file.
+
+The backup is a complete data folder. To restore it, stop the app, move its data folder aside, and put a copy of the backup in its place. To look at a backup first, start the app with `FLINT_DATA_DIR` set to a copy of it.
 
 ## Build one file
 
@@ -50,11 +85,11 @@ For existing code, add `let` to each first assignment and use `var` for any loca
 
 ## Concurrent requests
 
-Flint compiles the server app once. Each request runs in an isolated WebAssembly instance and holds an execution slot while computing. Storage calls and requests to other services release the slot while they wait, then resume the same request. At most 64 file operations from `std.storage` run at once, and the rest wait their turn. Flint code uses ordinary function calls. Browser calls also suspend while waiting for the server. Set `FLINT_WORKERS` to override the default of one execution slot per CPU core, from two to sixteen. The runtime admits up to 16,384 requests at once, including suspended requests. A batch counts as one request for each call it runs at once. A full server or a wait of more than 250 ms for an initial slot returns HTTP 503.
+Flint compiles the server app once. Each request runs in an isolated WebAssembly instance and holds an execution slot while computing. Storage calls and requests to other services release the slot while they wait, then resume the same request. At most 64 file operations from `std.storage` run at once, and the rest wait their turn. Flint code uses ordinary function calls. Browser calls also suspend while waiting for the server. Set `FLINT_WORKERS` to override the default of one execution slot per CPU core, from two to sixteen. A call that computes for more than 10 ms lets waiting calls have a turn, so long calls slow others down but don't lock them out. The runtime admits up to 16,384 requests at once, including suspended requests. A batch counts as one request for each call it runs at once. A full server or a wait of more than 250 ms for an initial slot returns HTTP 503.
 
 Each request may use up to 256 MB of WebAssembly memory for its records, lists, and text, plus 256 MB for nested calls. Flint has no garbage collector. A request's memory is freed when it ends, and loops reuse space as they go: when a turn of a `while` or `for` loop assigns no text, record, choice, list, or optional value to a variable from outside the loop, the next turn uses the same space again. So a loop that only counts or adds up can run as long as the deadline allows. A loop that builds a list or a text keeps what every turn made until the request ends.
 
-Building a long text by adding to its end shares one buffer, so `out = out + row` copies each row once or a few times. Adding to the front copies the whole text at every step, so a few thousand rows can reach the limit. Text written in the app itself is copied into every request's memory, so it's best to keep more than about 64 KB of it in storage instead. A small waiting request costs the server about 100 KB in all, including its connection. All requests together may add up to 2 GB beyond their first 64 KB of memory and first 32 KB of nested calls. The limit doesn't count connections, request bodies, or the temporary copies made while reading and writing JSON. Near that limit the server returns 503 to new requests, and a running request that needs more fails with a server error.
+Building a long text by adding to its end shares one buffer, so `out = out + row` copies each row once or a few times. Adding to the front copies the whole text at every step, so a few thousand rows can reach the limit. Text written in the app itself is copied into every request's memory, so it's best to keep more than about 64 KB of it in storage instead. A small waiting request costs the server about 100 KB in all, including its connection. All requests together may add up to 2 GB, or what `FLINT_MEMORY` says, beyond their first 64 KB of memory and first 32 KB of nested calls. Records being read from storage count for eight times their size until they are in the request, and one read may return at most 32 MB of them. The limit doesn't count connections, request bodies, or the temporary copies made while writing JSON. Near that limit the server returns 503 to new requests, and a running request that needs more fails with a server error.
 
 A request has five seconds. Compiled code can't be interrupted, so the compiler adds a countdown to every loop and function, and the server checks the deadline each time it runs out. Loops take from the countdown 64 turns at a time. Copying or comparing a lot of data counts as extra steps. Sending the reply has its own limit of 60 seconds, so a browser on a very slow connection can lose a reply of many megabytes partway.
 
@@ -62,7 +97,7 @@ The server keeps text, records, choices, and lists in WebAssembly memory. `FLINT
 
 `POST /rpc/<name>` runs one server function. `POST /rpc` runs up to 16 independent calls, as many at once as there are execution slots, sent as `[["name", [arguments]], ...]`, and replies with a list of their results in the same order. A busy server turns the whole batch away before any call runs. After that, its calls wait for slots and share one five-second deadline. If a call fails or the deadline passes, the others are told to stop and the failure is the reply, but anything already saved stays saved. Each call takes up to 16 KB of arguments, and all the results together up to 64 MB. The browser doesn't send batches yet ([plan](plans/together.md)).
 
-SQLite uses write-ahead logging, separate read connections, and one writer. Reads can proceed while writes wait for the writer. A handler error ends that request. Requests have a five-second execution deadline after admission, and a canceled request waiting for the writer leaves the queue. A write that has already entered SQLite can still commit after cancellation. The runtime does not automatically replay requests.
+SQLite uses write-ahead logging, separate read connections, and one writer. Reads can proceed while writes wait for the writer. A handler error ends that request. Requests have a five-second execution deadline after admission, and a canceled request waiting for the writer leaves the queue. A query or save that is still running at the deadline is stopped, and a stopped save changes nothing. A save that finished just before the deadline stays saved. The runtime does not automatically replay requests.
 
 ## Runtime bindings
 
@@ -78,6 +113,7 @@ On the server, write `import std.storage[MyRecord]` once per app, using the reco
 
 - `storage_exists(key: String) -> Bool` checks for a saved record by key without reading the list.
 - `storage_write(key: String, record: MyRecord) -> Bool` saves one JSON record atomically under an app-local key.
+- `storage_delete(key: String) -> Bool` removes a record. It returns `false` when there is none.
 - `storage_list(defaults: MyRecord, sort_field: String, legacy_sort_field: String) -> Array[MyRecord]` reads records, fills missing fields from the template, and optionally sorts descending by a string field. Pass empty strings to omit sorting or the legacy field alias. Storage uses one directory per app.
 
 The declarations live in [std/storage.fl](../std/storage.fl). An `extern fn` declaration is still available when defining new host bindings.
@@ -87,12 +123,29 @@ On the server, `import std.sqlite[MyRecord]` opens an embedded SQLite database a
 - `sqlite_exists(key: String) -> Bool` checks the key. `sqlite_save(key: String, record: MyRecord) -> Bool` inserts or updates a record. Both bind the key as a parameter.
 - `sqlite_find(key: String) -> MyRecord?` reads a record by key and returns `none` when the key is absent. `sqlite_get(key: String) -> Array[MyRecord]` does the same with a list.
 - `sqlite_update(key: String, version_field: String, expected: String, record: MyRecord) -> Bool` updates an existing record atomically if its version field matches the expected string. The replacement record must carry a new version string. A stale or missing record returns `false`.
+- `sqlite_delete(key: String) -> Bool` removes a record. It returns `false` when there is none.
+- `sqlite_begin()`, `sqlite_commit()`, and `sqlite_rollback()` keep several saves together. See [Save several records together](#save-several-records-together).
 - `sqlite_query(sql: String) -> Array[MyRecord]` runs a read-only SQL statement that returns a single JSON column of records. Use app-defined SQL such as `SELECT record FROM records WHERE json_extract(record, '$.draft.closed') = 0`. Use `sqlite_query_params(sql: String, params: Array[String]) -> Array[MyRecord]` to bind text values separately from the SQL. Use `sqlite_params(value)` for the first value and `sqlite_bind(params, value)` to return a new array with one more value. The array is bound in order to placeholders such as `?1` and `?2`. Keep the SQL fixed in the app and pass user-entered strings as values.
 - `new_id()` and `utc_now()` are available with the SQLite import.
 
 To add a field to a record that already has saved rows, make it optional. Old rows read as `none`. `flint check` can't see saved data, so a new required field passes the check and then every old row fails to load.
 
 See [std/sqlite.fl](../std/sqlite.fl) and [the issue tracker’s server](../issues/server.fl).
+
+### Save several records together
+
+```flint
+server fn move_money(from: Account, to: Account) -> Bool {
+  sqlite_begin()
+  sqlite_update(from.id, "version", from.version, Account(from.id, new_id(), from.cents - 500))
+  sqlite_update(to.id, "version", to.version, Account(to.id, new_id(), to.cents + 500))
+  sqlite_commit()
+}
+```
+
+Everything saved or deleted between `sqlite_begin()` and `sqlite_commit()` is kept together or not at all. If any `sqlite_save` or `sqlite_update` in between returned `false`, the saves after it do nothing, and `sqlite_commit()` keeps nothing and returns `false`. Reads in between see the new records. `sqlite_rollback()` drops the changes.
+
+If the function ends, fails, or runs out of time before `sqlite_commit()`, nothing is kept. Ending without either one is an error, so an early `return` can't lose saves silently. Other saves wait for the group, so it can't call a service or `wait_ms`.
 
 ### Calling other services
 

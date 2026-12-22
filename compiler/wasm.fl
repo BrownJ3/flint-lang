@@ -114,6 +114,10 @@ extern fn end_region(mark: Int) -> Bool
 extern fn note_call(index: Int) -> Bool
 extern fn note_assign(slot: Int, kind: String) -> Bool
 extern fn literal_int(node: Int) -> Int
+extern fn wide_size(node: Int) -> Int
+extern fn checks_numbers() -> Bool
+extern fn checked_parts(node: Int) -> Bool
+extern fn safe_step(node: Int) -> Bool
 extern fn literal_float(node: Int) -> Float
 extern fn emitter_error(message: String) -> Bool
 
@@ -155,7 +159,7 @@ fn section(out: Int, id: Int, payload: Int) -> Bool {
 }
 
 fn text(out: Int, name: String) -> Bool { sized(out, utf8(name)) }
-fn wasm_type(kind: String) -> Int { if kind == "Float" { 124 } else { 127 } }
+fn wasm_type(kind: String) -> Int { if kind == "Float" { 124 } else if kind == "!wide" { 126 } else { 127 } }
 fn block_type(kind: String, wants_value: Bool) -> Int { if wants_value and kind != "!return" { wasm_type(kind) } else { 64 } }
 
 fn indexed(out: Int, opcode: Int, index: Int) -> Bool {
@@ -560,10 +564,91 @@ fn binary_opcode(op: String, decimal: Bool) -> Int {
   else { if decimal { 163 } else { 109 } }
 }
 
+// Stop the call when the condition on the stack says a whole number no longer fits.
+fn emit_overflow(out: Int) -> Bool {
+  begin_if(out, "", false)
+  if in_memory() {
+    int_const(out, 3)
+    write_global(out, 1)
+  }
+  byte(out, 0)
+  byte(out, 11)
+}
+
+// Add or take away a number written in the code, as most loops do. The result fits when it moved the
+// right way.
+fn emit_step(out: Int, op: String, amount: Int) -> Bool {
+  let before = allocate_slot("Int")
+  let after = allocate_slot("Int")
+  put(out, before)
+  get(out, before)
+  int_const(out, amount)
+  byte(out, binary_opcode(op, false))
+  put(out, after)
+  get(out, after)
+  get(out, before)
+  byte(out, if op == "+" { 72 } else { 74 })
+  emit_overflow(out)
+  get(out, after)
+}
+
+// Work out a whole number in 64 bits. wide_size says which parts can't leave them, so one check at the
+// end covers a whole sum.
+fn emit_wide(out: Int, node: Int, scope: Int) -> Bool {
+  if wide_size(node) > 31 {
+    let op = node_name(node)
+    if checked_parts(node) {
+      emit_node(out, child(node, "left"), scope, true)
+      byte(out, 172)
+      emit_node(out, child(node, "right"), scope, true)
+      byte(out, 172)
+    } else {
+      emit_wide(out, child(node, "left"), scope)
+      emit_wide(out, child(node, "right"), scope)
+    }
+    byte(out, if op == "+" { 124 } else if op == "-" { 125 } else { 126 })
+  } else if node_kind(node) == "literal" {
+    byte(out, 66)
+    signed(out, literal_int(node))
+  } else {
+    emit_node(out, node, scope, true)
+    byte(out, 172)
+  }
+}
+
+// Turn the 64-bit number on the stack into an Int.
+fn emit_narrow(out: Int) -> Bool {
+  let whole = allocate_slot("!wide")
+  let result = allocate_slot("Int")
+  put(out, whole)
+  get(out, whole)
+  byte(out, 167)
+  put(out, result)
+  get(out, result)
+  byte(out, 172)
+  get(out, whole)
+  byte(out, 82)
+  emit_overflow(out)
+  get(out, result)
+}
+
 fn emit_binary(out: Int, node: Int, scope: Int) -> Bool {
   let left = child(node, "left")
   let right = child(node, "right")
   let op = node_name(node)
+  if node_type(node) == "Int" and (op == "+" or op == "-" or op == "*") {
+    if safe_step(node) or checks_numbers() == false {
+      emit_node(out, left, scope, true)
+      emit_node(out, right, scope, true)
+      return byte(out, binary_opcode(op, false))
+    }
+    if op != "*" and wide_size(left) == 31 and node_kind(right) == "literal" {
+      emit_node(out, left, scope, true)
+      return emit_step(out, op, literal_int(right))
+    }
+    emit_wide(out, node, scope)
+    return emit_narrow(out)
+  }
   emit_node(out, left, scope, true)
   if op == "and" {
     begin_if(out, "Bool", true)
@@ -869,10 +954,16 @@ fn emit_negate(out: Int, node: Int, scope: Int) -> Bool {
   } else if node_type(value) == "Float" {
     emit_node(out, value, scope, true)
     byte(out, 154)
-  } else {
+  } else if checks_numbers() == false {
     int_const(out, 0)
     emit_node(out, value, scope, true)
     byte(out, 107)
+  } else {
+    byte(out, 66)
+    byte(out, 0)
+    emit_wide(out, value, scope)
+    byte(out, 125)
+    emit_narrow(out)
   }
 }
 

@@ -84,7 +84,12 @@ func compareGenerated(t *testing.T, script string, seed int) {
 			const app = FlintHosted.instantiate({ bytes: Uint8Array.from(image.bytes), imports: image.imports, literals: image.literals,
 				signatures, arrays: map(image.arrays), recordTypes: map(image.recordTypes), layouts: image.layouts && map(image.layouts),
 				choiceTypes: new Map(Object.entries(image.choiceTypes).map(([name, cases]) => [name, map(cases)])) }, {});
-			return JSON.stringify(` + jsonText(t, program.Calls) + `.map(([name, args]) => app.run(name, ...args)));
+			return JSON.stringify(` + jsonText(t, program.Calls) + `.map(([name, args]) => {
+				try { return app.run(name, ...args); } catch (error) {
+					if (!/whole number/.test(error.message)) throw error;
+					return 'overflow';
+				}
+			}));
 		})()`)
 		if err != nil {
 			t.Fatal(err)
@@ -110,7 +115,9 @@ func compareGenerated(t *testing.T, script string, seed int) {
 			}
 			reply, err := workers.call(t.Context(), name, args)
 			var server any
-			if err != nil || json.Unmarshal(reply.Result, &server) != nil {
+			if errors.Is(err, errOverflow) {
+				server = "overflow"
+			} else if err != nil || json.Unmarshal(reply.Result, &server) != nil {
 				t.Fatalf("%s%s: %v %s", name, entry[1], err, reply.Result)
 			}
 			if !reflect.DeepEqual(server, expected[i]) || !reflect.DeepEqual(browser[i], expected[i]) {

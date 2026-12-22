@@ -55,7 +55,7 @@ func TestBenchmarks(t *testing.T) {
 		for _, job := range []struct {
 			name, args, want string
 			repeat           int
-		}{{"empty", "[]", "0", 200}, {"records", "[100000]", "704782704", 1}, {"walk", "[100]", "99900000", 1}, {"words", "[100000]", "1", 1}, {"many", "[50000]", string(many), 1}} {
+		}{{"empty", "[]", "0", 200}, {"records", "[100000]", "50000", 1}, {"walk", "[100]", "99900000", 1}, {"words", "[100000]", "1", 1}, {"many", "[50000]", string(many), 1}} {
 			var args []json.RawMessage
 			if err := json.Unmarshal([]byte(job.args), &args); err != nil {
 				t.Fatal(err)

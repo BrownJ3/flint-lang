@@ -35,6 +35,12 @@ fn initials(people: Array[Person]) -> Array[String] {
 
 List values need the app runtime. Sprite code uses the fixed-size `List[Type](capacity)` instead. `for` is a reserved word, and `array_append` cannot be used as a function name.
 
+## Whole numbers
+
+An `Int` holds whole numbers from -2,147,483,648 to 2,147,483,647. A result outside that range stops the call with an error, and so does dividing by zero. In a sum such as `a + b - c`, only the final result has to fit. Sprite games are the exception: their numbers wrap around.
+
+A `Float` can become infinite, such as after dividing by zero, but it can't be saved or sent.
+
 ## Optional values
 
 Add `?` to a type when a value might be missing.

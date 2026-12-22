@@ -11,7 +11,7 @@ function records(rounds) {
   let total = 0;
   for (let i = 0; i < rounds; i++) {
     const step = { case: 'move', value: { x: i, y: 2 } };
-    if (step.case === 'move') total = (total + step.value.x - step.value.y) | 0;
+    if (step.case === 'move') total = (step.value.x - step.value.y - total) | 0;
     else total = 0;
   }
   return total;

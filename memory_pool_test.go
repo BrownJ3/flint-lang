@@ -14,7 +14,7 @@ import (
 func TestPooledMemoryNeverCarriesData(t *testing.T) {
 	pool := &memoryPool{}
 	for round := range 200 {
-		memory, allocator := pool.forCall()
+		memory, allocator := pool.forCall(nil)
 		allocator.Allocate(65536, 1<<26)
 		size := uint64(65536 * (1 + round%7))
 		buffer := memory.Reallocate(65536)
@@ -41,7 +41,7 @@ func TestPooledMemoryNeverCarriesData(t *testing.T) {
 		memory.Free()
 	}
 	// Memory freed before its call released it, as when the runtime closes, is never cleared or reused.
-	memory, allocator := pool.forCall()
+	memory, allocator := pool.forCall(nil)
 	allocator.Allocate(65536, 1<<26)
 	buffer := memory.Reallocate(65536)
 	buffer[100] = 42
@@ -49,7 +49,7 @@ func TestPooledMemoryNeverCarriesData(t *testing.T) {
 	if buffer[100] != 42 {
 		t.Fatal("memory still in use was cleared")
 	}
-	if next, _ := pool.forCall(); next != nil {
+	if next, _ := pool.forCall(nil); next != nil {
 		next.take(65536)
 		if &next.buffer[:1][0] == &buffer[0] {
 			t.Fatal("memory still in use was handed to another call")

@@ -44,7 +44,7 @@ async function measure(memory) {
   const app = FlintHosted.load(read('bench/values.fl'), compiler, {}, { memory });
   const run = (name, rounds, expected) => () => assert.equal(app.run(name, ...(rounds ? [rounds] : [])), expected);
   const jobs = {
-    empty: run('empty', 0, 0), records: run('records', 100000, 704782704), walk: run('walk', 100, 99900000),
+    empty: run('empty', 0, 0), records: run('records', 100000, 50000), walk: run('walk', 100, 99900000),
     many: () => assert.equal(app.run('many', 50000).length, 50000),
     words: run('words', 100000, 1), page: issuesPage(memory)
   };

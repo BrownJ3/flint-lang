@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,8 @@ import (
 
 type sqliteDB struct {
 	connection *sqlite3.Conn
+	// budget limits what the running call may read.
+	budget *readBudget
 }
 
 func openSQLite(directory string) (*sqliteDB, error) {
@@ -55,7 +58,7 @@ func connectSQLite(path string, mode sqlite3.OpenFlag, wait time.Duration) (*sql
 		connection.Close()
 		return nil, fmt.Errorf("SQLite: %w", err)
 	}
-	return &sqliteDB{connection}, nil
+	return &sqliteDB{connection: connection}, nil
 }
 
 type sqliteRuntime struct {
@@ -97,26 +100,123 @@ func (db *sqliteRuntime) close() {
 	db.writer.close()
 }
 
+// saveGroup is what one call has open between sqlite_begin and sqlite_commit. It holds the only writer.
+type saveGroup struct{ failed bool }
+
+var errUnfinishedGroup = errors.New("the call ended without sqlite_commit or sqlite_rollback, so nothing it saved after sqlite_begin was kept")
+
 func (db *sqliteRuntime) call(ctx context.Context, operation string, args []json.RawMessage) (any, error) {
-	if operation == "sqlite_save" || operation == "sqlite_update" {
+	call, _ := ctx.Value(callContextKey{}).(*serverCall)
+	if call != nil && call.group != nil {
+		return db.inGroup(ctx, call, operation, args)
+	}
+	switch operation {
+	case "sqlite_commit", "sqlite_rollback":
+		return nil, fmt.Errorf("%s needs sqlite_begin first", operation)
+	case "sqlite_begin", "sqlite_save", "sqlite_update", "sqlite_delete":
 		select {
 		case db.write <- struct{}{}:
-			defer func() { <-db.write }()
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if operation == "sqlite_begin" && call != nil {
+			_, err := db.writer.within(ctx, func() (any, error) { return db.writer.run("BEGIN IMMEDIATE", false) })
+			if err != nil {
+				<-db.write
+				return nil, err
+			}
+			call.group = &saveGroup{}
+			return true, nil
 		}
-		return db.writer.call(operation, args)
+		defer func() { <-db.write }()
+		return db.writer.within(ctx, func() (any, error) { return db.writer.call(operation, args) })
+	}
+	if guest := visitorFrom(ctx); guest != nil {
+		// Slow reads can't be paused, so one visitor gets at most half of the connections.
+		select {
+		case guest.readers <- struct{}{}:
+			defer func() { <-guest.readers }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	select {
 	case reader := <-db.readers:
 		defer func() { db.readers <- reader }()
-		return reader.call(operation, args)
+		return reader.within(ctx, func() (any, error) { return reader.call(operation, args) })
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// inGroup runs an operation on the writer that this call holds, so its reads see its own saves.
+func (db *sqliteRuntime) inGroup(ctx context.Context, call *serverCall, operation string, args []json.RawMessage) (any, error) {
+	switch operation {
+	case "sqlite_begin":
+		return nil, errors.New("sqlite_begin was called again before sqlite_commit or sqlite_rollback")
+	case "sqlite_rollback":
+		db.endGroup(call, false)
+		return true, nil
+	case "sqlite_commit":
+		return db.endGroup(call, true), nil
+	}
+	// SQLite can end the group by itself, such as when the disk is full. Anything saved after that would be
+	// kept alone, so a group that has failed saves nothing more.
+	writes := operation == "sqlite_save" || operation == "sqlite_update" || operation == "sqlite_delete"
+	ended := db.writer.connection.GetAutocommit()
+	if ended {
+		call.group.failed = true
+	}
+	if call.group.failed && writes {
+		return false, nil
+	}
+	if ended {
+		return nil, errors.New("SQLite ended this group of saves after an error, so nothing in it can be read or kept")
+	}
+	value, err := db.writer.within(ctx, func() (any, error) { return db.writer.call(operation, args) })
+	if saved, _ := value.(bool); err != nil || ((operation == "sqlite_save" || operation == "sqlite_update") && !saved) {
+		call.group.failed = true
+	}
+	return value, err
+}
+
+// endGroup keeps every save in the group or none of them, and says whether it kept them. SQLite can end a
+// transaction by itself, such as when the disk is full.
+func (db *sqliteRuntime) endGroup(call *serverCall, keep bool) bool {
+	failed := call.group.failed
+	call.group = nil
+	defer func() { <-db.write }()
+	if keep && !failed && !db.writer.connection.GetAutocommit() {
+		_, err := db.writer.run("COMMIT", false)
+		if err == nil {
+			return true
+		}
+		log.Printf("could not finish a group of saves: %s", oneLine(err))
+	}
+	if !db.writer.connection.GetAutocommit() {
+		if _, err := db.writer.run("ROLLBACK", false); err != nil {
+			log.Printf("could not undo a group of saves: %s", oneLine(err))
+		}
+	}
+	return false
+}
+
+// within stops SQLite at the call's deadline. A save that is stopped changes nothing.
+func (db *sqliteDB) within(ctx context.Context, work func() (any, error)) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	before := db.connection.SetInterrupt(ctx)
+	db.budget = budgetFrom(ctx)
+	defer func() {
+		db.budget = nil
+		db.connection.SetInterrupt(before)
+	}()
+	value, err := work()
+	if err != nil && errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return value, err
 }
 
 func (db *sqliteDB) close() {
@@ -167,7 +267,11 @@ func (db *sqliteDB) run(sql string, readOnly bool, params ...string) ([]json.Raw
 	rows := make([]json.RawMessage, 0)
 	for stmt.Step() {
 		// SQLite owns the text and reuses it for the next row.
-		rows = append(rows, append([]byte{}, stmt.ColumnRawText(0)...))
+		row := stmt.ColumnRawText(0)
+		if err := db.budget.add(len(row)); err != nil {
+			return nil, err
+		}
+		rows = append(rows, append([]byte{}, row...))
 	}
 	if err := stmt.Err(); err != nil {
 		return nil, fmt.Errorf("SQLite: %w", err)
@@ -284,13 +388,20 @@ func (db *sqliteDB) call(operation string, args []json.RawMessage) (any, error) 
 			false, string(args[3]), first, path, version, string(args[3]), path, version)
 		return len(rows) != 0, err
 	}
+	if operation == "sqlite_delete" {
+		rows, err := db.run("DELETE FROM records WHERE id = ? RETURNING 1", false, first)
+		return len(rows) != 0, err
+	}
 	if operation == "sqlite_exists" {
 		rows, err := db.run("SELECT 1 FROM records WHERE id = ?", true, first)
 		return len(rows) != 0, err
 	}
 	_, err := db.run("INSERT INTO records VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET record = excluded.record", false, first, string(args[1]))
+	if errors.Is(err, sqlite3.INTERRUPT) {
+		return nil, err
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		log.Printf("could not save %s: %s", first, oneLine(err))
 	}
 	return err == nil, nil
 }

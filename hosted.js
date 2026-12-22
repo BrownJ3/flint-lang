@@ -245,7 +245,11 @@ const FlintHosted = (() => {
       function explain(error) {
         const failure = instance.exports['flint:failure']?.value;
         if (failure === 1) return new RangeError('This call needs more memory than the 256 MB limit.');
-        return failure === 2 ? new RangeError('Flint array index is out of bounds.') : error;
+        if (failure === 2) return new RangeError('Flint array index is out of bounds.');
+        // With values outside memory there is no such global, and only a number that doesn't fit stops here.
+        const trap = error?.name === 'RuntimeError' || /^wasm error: /.test(error?.message) ? error.message : '';
+        return failure === 3 || (failure === undefined && /unreachable/i.test(trap)) || /integer overflow|unrepresentable/i.test(trap)
+          ? new RangeError('A whole number went past the largest or smallest Int, 2,147,483,647 or -2,147,483,648.') : error;
       }
 
       const imports = { flint: Object.create(null), host: Object.create(null), remote: Object.create(null) };

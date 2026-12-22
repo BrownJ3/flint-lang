@@ -94,12 +94,33 @@ function loadStages(stages, library, compilerSources) {
   return bootstrapCompiler(compilerSources, library, Flint, shipped, bootstrapTypeChecker, bootstrapCodegen);
 }
 
+// The standard section that names functions, so the engine's error says where a call stopped.
+function nameSection(functions) {
+  const number = value => {
+    const bytes = [];
+    do {
+      bytes.push(value > 127 ? value & 127 | 128 : value);
+      value >>>= 7;
+    } while (value);
+    return bytes;
+  };
+  const sized = bytes => [...number(bytes.length), ...bytes];
+  const text = value => sized([...new TextEncoder().encode(value)]);
+  const names = functions.sort(([a], [b]) => a - b).flatMap(([index, name]) => [...number(index), ...text(name)]);
+  return [0, ...sized([...text('name'), 1, ...sized([...number(functions.length), ...names])])];
+}
+
 // The server and the browser exchange JSON, so each can keep its values in memory without the other.
 function compileNative(server, browser, library, compilerSources, stages, memory, serverMemory = memory) {
   const compiler = stages ? loadStages(stages, library, compilerSources) : buildStages(library, compilerSources).compiler;
   const serverProgram = withSourceLocation(() => compiler.compileGame(server, { host: true, target: 'server', memory: serverMemory && { ...serverMemory, checks: true } }), server);
+  const lines = server.split(/\r\n?|\n/);
+  const named = [...serverProgram.signatures].filter(([, signature]) => signature.body);
   const image = {
-    bytes: Array.from(serverProgram.bytes),
+    bytes: [...serverProgram.bytes, ...nameSection(named.map(([name, { index }]) => [index, name]))],
+    // Library functions have lines in their own files, so leave those out.
+    lines: Object.fromEntries(named.map(([name, { token }]) => [name, token?.line])
+      .filter(([name, line]) => new RegExp('\\bfn\\s+' + name + '\\b').test(lines[line - 1] ?? ''))),
     signatures: Object.fromEntries([...serverProgram.signatures]
       .filter(([, signature]) => signature.server && signature.body)
       .map(([name, signature]) => [name, { params: signature.params, result: signature.result }])),

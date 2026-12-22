@@ -98,9 +98,12 @@ func (pool *requestWorkers) batch(ctx context.Context, calls []batchCall) (rpcRe
 					return
 				}
 				if !holding {
+					pool.waiting.Add(1)
 					select {
 					case pool.cpu <- struct{}{}:
+						pool.waiting.Add(-1)
 					case <-ctx.Done():
+						pool.waiting.Add(-1)
 						stop(rpcReply{}, ctx.Err())
 						return
 					}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,7 +36,8 @@ func (s storage) operate(ctx context.Context, operation string, args []json.RawM
 		return hex.EncodeToString(bytes[:]), nil
 	case "utc_now":
 		return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"), nil
-	case "sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_get", "sqlite_find", "sqlite_update":
+	case "sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_get", "sqlite_find", "sqlite_update",
+		"sqlite_delete", "sqlite_begin", "sqlite_commit", "sqlite_rollback":
 		if s.db == nil {
 			return nil, errors.New("SQLite is unavailable")
 		}
@@ -60,10 +62,27 @@ func (s storage) operate(ctx context.Context, operation string, args []json.RawM
 			return false, nil
 		}
 		if err := s.write(key, args[1]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			log.Printf("could not save %s.json: %s", key, oneLine(err))
 			return false, nil
 		}
 		return true, nil
+	case "storage_delete":
+		var key string
+		if len(args) != 1 || json.Unmarshal(args[0], &key) != nil || !recordKey.MatchString(key) {
+			return false, nil
+		}
+		path := filepath.Join(s.directory, key+".json")
+		info, err := os.Lstat(path)
+		if err == nil && !info.Mode().IsRegular() {
+			return false, nil
+		}
+		if err == nil {
+			err = os.Remove(path)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("could not delete %s.json: %s", key, oneLine(err))
+		}
+		return err == nil, nil
 	case "storage_list":
 		if len(args) != 3 {
 			return nil, errors.New("storage_list needs three arguments")
@@ -79,7 +98,7 @@ func (s storage) operate(ctx context.Context, operation string, args []json.RawM
 		if err := json.Unmarshal(args[2], &legacyField); err != nil {
 			return nil, err
 		}
-		return s.list(defaults, sortField, legacyField)
+		return s.list(ctx, defaults, sortField, legacyField)
 	default:
 		return nil, errors.New("unknown storage operation")
 	}
@@ -102,24 +121,34 @@ func (s storage) write(key string, record []byte) error {
 	return os.Rename(file.Name(), filepath.Join(s.directory, key+".json"))
 }
 
-func (s storage) list(defaults any, sortField, legacyField string) ([]any, error) {
+func (s storage) list(ctx context.Context, defaults any, sortField, legacyField string) ([]any, error) {
 	files, err := os.ReadDir(s.directory)
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]any, 0, len(files))
+	entries, budget := make([]any, 0, len(files)), budgetFrom(ctx)
 	for _, file := range files {
 		key, suffix := strings.CutSuffix(file.Name(), ".json")
 		if !suffix || !file.Type().IsRegular() || !recordKey.MatchString(key) {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		data, err := os.ReadFile(filepath.Join(s.directory, file.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			// Another call deleted it after this list began.
+			continue
+		}
 		if err != nil {
+			return nil, err
+		}
+		if err := budget.add(len(data)); err != nil {
 			return nil, err
 		}
 		var value any
 		if err := json.Unmarshal(data, &value); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s is damaged: %w", file.Name(), err)
 		}
 		if entry, ok := value.(map[string]any); ok && legacyField != "" {
 			_, current := entry[sortField]
@@ -158,4 +187,56 @@ func fillDefaults(defaults, value any) any {
 		}
 	}
 	return filled
+}
+
+// readBudget counts what a call reads from storage against the memory all calls share, until the records
+// are inside the call and counted there. A record takes about eight times its text while it is read.
+type readBudget struct {
+	pool             *requestWorkers
+	visitor          *visitor
+	pending, charged int64
+}
+
+const (
+	readCost     = 8
+	maxReadBytes = 32 << 20
+)
+
+type readBudgetKey struct{}
+
+var errReadSize = errors.New("this read returns more than 32 MB of records. Ask for fewer, such as with LIMIT in the SQL")
+
+// budgetFrom returns nothing when Flint itself is reading, such as while it starts. That has no limit.
+func budgetFrom(ctx context.Context) *readBudget {
+	budget, _ := ctx.Value(readBudgetKey{}).(*readBudget)
+	return budget
+}
+
+func (budget *readBudget) add(size int) error {
+	if budget == nil {
+		return nil
+	}
+	// Small reads never touch the shared count.
+	if budget.pending += readCost * int64(size+32); budget.pending < 256<<10 {
+		return nil
+	}
+	if budget.charged+budget.pending > readCost*maxReadBytes {
+		return errReadSize
+	}
+	memory := &budget.pool.memory
+	if !budget.visitor.charge(budget.pending, memory.most()) {
+		return errServerMemory
+	}
+	if !memory.charge(budget.pending) {
+		budget.visitor.give(budget.pending)
+		return errServerMemory
+	}
+	budget.charged += budget.pending
+	budget.pending = 0
+	return nil
+}
+
+func (budget *readBudget) release() {
+	budget.pool.memory.held.Add(-budget.charged)
+	budget.visitor.give(budget.charged)
 }
