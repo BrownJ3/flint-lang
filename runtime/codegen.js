@@ -106,6 +106,10 @@ function outputBridge(context) {
       },
       builtin_offset: (index, param) => entries[index].offsets[param],
       heap_start: () => heap ? Math.max(heap.start, literalStart + literalData.length) : 0,
+      // Space before the literals for one small record on its way into a list.
+      row_scratch: () => literalStart - 16,
+      made_row: handle => Boolean(heap && madeRecord(nodes[handle]) && hosted.rowSize(madeRecord(nodes[handle]).result)),
+      row_size: kind => hosted.rowSize?.(kind) ?? 0,
       heap_pages: () => heap ? heap.pages + Math.ceil(literalData.length / 65536) : 0,
       literal_start: () => literalStart,
       literal_bytes: () => newBuffer([...literalData]),

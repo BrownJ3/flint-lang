@@ -48,6 +48,8 @@ type wasmImport struct {
 type wasmLayout struct {
 	Choice bool
 	Size   uint64
+	// Row is the size of each item when lists hold these records side by side, or 0.
+	Row    int
 	Fields []struct {
 		Name, Type string
 		Offset     uint32
@@ -533,6 +535,14 @@ func (walk *valueWalk) copy(kind string, value any, depth int) any {
 }
 
 func (call *serverCall) write(ctx context.Context, layout wasmLayout, value map[string]any) uint64 {
+	stored, tag := call.placeFields(ctx, layout, value)
+	address := call.allocate(ctx, layout.Size)
+	call.fill(layout, address, stored, tag)
+	return uint64(address)
+}
+
+// placeFields puts what a record or choice holds into memory. tag is the case number, or -1 for a record.
+func (call *serverCall) placeFields(ctx context.Context, layout wasmLayout, value map[string]any) ([]uint64, int) {
 	fields, tag := layout.Fields, -1
 	if layout.Choice {
 		for i, field := range fields {
@@ -550,7 +560,14 @@ func (call *serverCall) write(ctx context.Context, layout wasmLayout, value map[
 			stored[i] = call.place(ctx, field.Type, value[field.Name])
 		}
 	}
-	address, memory := call.allocate(ctx, layout.Size), call.module.Memory()
+	return stored, tag
+}
+
+func (call *serverCall) fill(layout wasmLayout, address uint32, stored []uint64, tag int) {
+	fields, memory := layout.Fields, call.module.Memory()
+	if tag >= 0 {
+		fields = fields[tag : tag+1]
+	}
 	ok := tag < 0 || memory.WriteUint32Le(address, uint32(tag))
 	for i, field := range fields {
 		if field.Type == "Float" {
@@ -562,10 +579,12 @@ func (call *serverCall) write(ctx context.Context, layout wasmLayout, value map[
 	if !ok {
 		panic("Flint wrote outside its memory")
 	}
-	return uint64(address)
 }
 
-func itemSize(kind string) int {
+func (image *serverImage) itemSize(kind string) int {
+	if row := image.Layouts[kind].Row; row > 0 {
+		return row
+	}
 	if kind == "Float" {
 		return 8
 	}
@@ -574,11 +593,18 @@ func itemSize(kind string) int {
 
 // writeList makes a list whose items have no spare room, so appending to it copies them first.
 func (call *serverCall) writeList(ctx context.Context, element string, items []any) uint64 {
-	stored := make([]uint64, len(items))
-	for i, item := range items {
-		stored[i] = call.place(ctx, element, item)
+	layout := call.pool.program.Layouts[element]
+	var stored []uint64
+	var rows [][]uint64
+	for _, item := range items {
+		if layout.Row > 0 {
+			fields, _ := call.placeFields(ctx, layout, item.(map[string]any))
+			rows = append(rows, fields)
+		} else {
+			stored = append(stored, call.place(ctx, element, item))
+		}
 	}
-	size, length := itemSize(element), uint32(len(items))
+	size, length := call.pool.program.itemSize(element), uint32(len(items))
 	bytes := (16 + size*len(items) + 7) &^ 7
 	address := call.allocate(ctx, uint64(bytes))
 	// The view reaches the module's memory directly.
@@ -588,6 +614,9 @@ func (call *serverCall) writeList(ctx context.Context, element string, items []a
 	}
 	for i, part := range []uint32{length, address + 8, length, length} {
 		binary.LittleEndian.PutUint32(data[4*i:], part)
+	}
+	for i, fields := range rows {
+		call.fill(layout, address+uint32(16+size*i), fields, -1)
 	}
 	for i, item := range stored {
 		if size == 8 {
@@ -613,7 +642,7 @@ func (walk *valueWalk) readList(element string, address uint32, depth int) []any
 	if int(length)*64 > maxValueSize-walk.size {
 		panic(callFailure{errValueSize})
 	}
-	size := itemSize(element)
+	size, row := walk.call.pool.program.itemSize(element), walk.call.pool.program.Layouts[element].Row > 0
 	data, ok := memory.Read(start+8, length*uint32(size))
 	if !ok {
 		panic("Flint read outside its memory")
@@ -621,7 +650,9 @@ func (walk *valueWalk) readList(element string, address uint32, depth int) []any
 	items := make([]any, length)
 	for i := range items {
 		var raw uint64
-		if size == 8 {
+		if row {
+			raw = uint64(start) + 8 + uint64(size*i)
+		} else if size == 8 {
 			raw = binary.LittleEndian.Uint64(data[8*i:])
 		} else {
 			raw = uint64(binary.LittleEndian.Uint32(data[4*i:]))

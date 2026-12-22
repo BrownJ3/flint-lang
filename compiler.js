@@ -896,7 +896,7 @@ const Flint = (() => {
     const builtins = [];
     const layouts = host && memory ? new Map() : null;
     // Tests pass memory: { start } to begin near the end of a page, so growth happens at awkward moments.
-    const heap = layouts && { literals: Math.ceil(Math.max(offset, 8) / 8) * 8, start: Math.ceil(Math.max(offset, memory.start ?? 8) / 8) * 8, pages: Math.ceil(offset / 65536) + 4096 };
+    const heap = layouts && { literals: Math.ceil(Math.max(offset, 8) / 8) * 8 + 16, start: Math.ceil(Math.max(offset, memory.start ?? 8) / 8) * 8 + 16, pages: Math.ceil(offset / 65536) + 4096 };
     function layOut(fields, first) {
       let size = first;
       const placed = fields.map(field => {
@@ -913,16 +913,26 @@ const Flint = (() => {
       return signature;
     }
     const inMemory = field => ({ index: -1, offset: field.offset, result: field.type });
-    const hosted = host ? { literals: [], records: new Map(), arrays: new Map(), optionals: new Map(), choices: new Map() } : null;
+    const hosted = host ? { rowSize, literals: [], records: new Map(), arrays: new Map(), optionals: new Map(), choices: new Map() } : null;
     function addImport(module, name, params, result, metadata = {}) {
       const signature = { module, name, params, result, index: imports.length, ...metadata };
       imports.push(signature);
       return signature;
     }
-    // Every element except Float takes 4 bytes, so two versions of each list function cover all types.
+    // A list holds its small records side by side, copied in. Values never change, so a record read from
+    // a list can be the copy inside it. Larger records are held by address, so sharing one stays cheap.
+    const rowLimit = 16;
+    function rowSize(type) {
+      const fields = layouts && recordTypes.get(type);
+      const size = fields ? layOut(fields, 0).size : 0;
+      return size <= rowLimit ? size : 0;
+    }
+    // Every other element except Float takes 4 bytes, so one version of each list function covers all the
+    // types of each size.
     function arrayBuiltin(operation, element) {
-      const kind = element === 'Float' ? 'Float' : 'Int';
-      const name = operation + ':' + kind;
+      const size = rowSize(element);
+      const kind = size || element === 'Float' ? element : 'Int';
+      const name = operation + ':' + (size || kind);
       const list = { type: 'Array[' + kind + ']' };
       return builtins.find(entry => entry.name === name) ?? (operation === 'at'
         ? addBuiltin(name, [list, { type: 'Int' }], kind, { work: 'at' })
@@ -999,7 +1009,7 @@ const Flint = (() => {
       for (const record of records) {
         const type = record.token.value;
         const layout = layouts && layOut(record.fields, 0);
-        layouts?.set(type, layout);
+        if (layout) layouts.set(type, { ...layout, row: rowSize(type) });
         const constructor = layout ? addBuiltin('new:' + type, record.fields, type, { work: 'new', size: layout.size, tag: -1, offsets: layout.fields.map(field => field.offset) })
           : addImport('flint', 'new:' + type, record.fields, type, { kind: 'new' });
         declare(type, constructor, record.token);

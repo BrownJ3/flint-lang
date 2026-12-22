@@ -541,3 +541,62 @@ fn far(turns: Int) -> Int {
 }`);
   assert.equal(app.run('far', 100000000), 100000000);
 });
+
+const rows = `type Point { x: Int
+  y: Int }
+type Four { a: Int
+  b: String
+  c: Array[Point]
+  d: Bool }
+type Five { a: Int
+  b: Int
+  c: Int
+  d: Int
+  e: Int }
+fn points(size: Int) -> Array[Point] {
+  var all: Array[Point] = []
+  var i = 0
+  while i < size {
+    all = array_append(all, Point(i, i * 2))
+    i = i + 1
+  }
+  all
+}
+fn held(size: Int) -> Array[Point] {
+  let all = points(size)
+  let first = array_at(all, 0)
+  var last = first
+  for point in all { last = point }
+  let more = array_append(array_append(points(3), last), first)
+  let other = array_append(all, Point(-1, -2))
+  let another = array_append(all, Point(-3, -4))
+  [first, last, array_at(more, 3), array_at(more, 4), array_at(other, size), array_at(another, size)]
+}
+fn nested(size: Int) -> Array[Four] {
+  [Four(size, "one", points(size), true), Four(array_count([Point(1, 2), Point(3, 4)]), int_text(size), array_append(points(1), Point(array_count(points(2)), 9)), false)]
+}
+fn wide(size: Int) -> Array[Five] {
+  let five = Five(1, 2, 3, 4, size)
+  [five, five, Five(size, 0, 0, 0, 0)]
+}
+fn given(all: Array[Four], more: Array[Point]) -> Int {
+  var total = 0
+  for four in all {
+    for point in four.c { total = total + point.x * point.y }
+    if four.d { total = total + length(four.b) }
+  }
+  for point in array_append(more, Point(5, 5)) { total = total * 3 + point.x - point.y }
+  total
+}
+fn maybe(all: Array[Point], at: Int) -> Point? { array_get(all, at) }`;
+
+test('records held side by side in a list match records held by address', () => {
+  const given = [{ a: 1, b: 'é🙂', c: [{ x: 2, y: 3 }, { x: -4, y: 5 }], d: true }, { a: 0, b: '', c: [], d: false }];
+  const calls = [['points', 0], ['points', 9], ['held', 1], ['held', 4], ['held', 5], ['held', 3000], ['nested', 3], ['wide', 7],
+    ['given', given, [{ x: 8, y: 1 }]], ['given', [], []], ['maybe', given[0].c, 1], ['maybe', given[0].c, 2], ['maybe', given[0].c, -1]];
+  const outside = hosted.load(rows, compiler, {}, {});
+  for (const start of [8, 65400, 65520]) {
+    const app = hosted.load(rows, compiler, {}, { memory: { start } });
+    for (const [name, ...args] of calls) assert.deepEqual(app.run(name, ...args), outside.run(name, ...args), name + ' from ' + start);
+  }
+});

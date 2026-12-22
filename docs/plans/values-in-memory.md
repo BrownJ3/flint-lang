@@ -12,7 +12,7 @@ From `bench/run` on an Apple M2 Pro, in milliseconds. Before is optional values 
 | Work, values in memory | Browser before | Browser now | Server before | Server now |
 | --- | --- | --- | --- | --- |
 | Make and read 100,000 records | 0.55 | 0.09 | 0.60 | 0.08 |
-| Walk 100,000 records in a list | 0.10 | 0.11 | 0.23 | 0.17 |
+| Walk 100,000 records in a list | 0.10 | 0.07 | 0.23 | 0.14 |
 | Join and compare 100,000 strings | 66 | 1.8 | 52 | 2.4 |
 | Load 500 issues, without drawing | 3.3 | 4.9 | | |
 
@@ -23,6 +23,8 @@ From `bench/run` on an Apple M2 Pro, in milliseconds. Before is optional values 
 **Loops reuse space.** Values never change, so what one turn of a loop makes can outlive the turn only through a variable from outside the loop. When the body assigns no such variable, apart from Ints, Floats, and Bools, each turn moves the end of the heap back to where it started. This needs no garbage collector. A call's memory goes to another call later, so the module also records the furthest it ever reached, and the server clears up to there.
 
 **Records that never leave are never made.** When a name only ever holds a record made right there, and the code only reads its fields, nothing can tell whether the record exists. Its fields then live in local slots. A `match` on a case made right there runs that case directly, with no choice made. A record that is returned, stored, or passed to a function is made as before, and so is everything in a function that would need more than 1,000 such slots.
+
+**Lists hold small records side by side.** A record of up to 16 bytes is copied into the list, and reading it gives its address inside the list. That is safe because values never change and a list never moves items it has handed out. Larger records are held by address, so putting one in many lists stays cheap. A small record made only to be added to a list waits in one fixed place, and takes no space of its own. A `for` loop steps from one item's address to the next.
 
 **Loops count turns in a slot.** Each function counts its loop turns locally and takes 64 steps at a time from the deadline countdown, so most turns never touch the shared count. The slot lasts for the whole function, so short loops inside other loops still add up. A function with loops pays for its first 64 turns when it starts.
 
