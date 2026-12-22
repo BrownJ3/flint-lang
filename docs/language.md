@@ -61,7 +61,7 @@ together {
 
 A `together` block holds 2 to 16 `let` lines, and each one calls a server function directly. The calls don't depend on each other: a call can't use a name from the same block, and an argument can't call another server function. The names are usable after the block. Handle typed errors after the block with `match` or `?`. The block isn't a transaction, so keep writes that must happen together in one server function.
 
-For now the calls run one after another. A later step sends them from the browser in one request, so they run at the same time ([plan](plans/together.md)).
+In server code, the requests from `http_get`, `http_post`, and `http_send` run at the same time, and so does `wait_ms`. Two requests of 200 ms take about 200 ms. Your own server functions still run one after another for now, on the server and from the browser. A later step sends them from the browser in one request, so they run at the same time ([plan](plans/together.md)).
 
 ## Typed outcomes
 

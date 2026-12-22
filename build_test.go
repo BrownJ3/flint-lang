@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -160,6 +161,18 @@ func TestBuildProblems(t *testing.T) {
 	}
 	if _, err := readBuiltApp(built); err == nil || !strings.Contains(err.Error(), "damaged") {
 		t.Errorf("one changed byte returned %v", err)
+	}
+	// A file it can't read could be anything, so it stays too.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(program, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeBuiltApp(built, program, builtApp{}); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("building over an unreadable file returned %v", err)
+		}
+		if err := os.Chmod(program, 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := writeBuiltApp(built, program, builtApp{}); err == nil || !strings.Contains(err.Error(), "isn't a built Flint app") {
 		t.Errorf("building over another file returned %v", err)

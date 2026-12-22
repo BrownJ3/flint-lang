@@ -23,7 +23,7 @@ func loadCompiler(vm *engine) (library, compilerSources map[string]string, err e
 		}
 	}
 	library, compilerSources = map[string]string{}, map[string]string{}
-	for _, name := range []string{"browser", "storage", "sqlite", "collection", "form"} {
+	for _, name := range []string{"browser", "storage", "sqlite", "collection", "form", "http", "json", "time"} {
 		library[name] = string(mustEmbed("std/" + name + ".fl"))
 	}
 	for _, name := range []string{"lexer", "expressions", "program", "types", "wasm"} {
@@ -35,7 +35,7 @@ func loadCompiler(vm *engine) (library, compilerSources map[string]string, err e
 func stageSources() string {
 	hash := sha256.New()
 	for _, name := range append(append([]string{}, compilerScripts...), "compiler/lexer.fl", "compiler/expressions.fl", "compiler/program.fl", "compiler/types.fl", "compiler/wasm.fl",
-		"std/browser.fl", "std/storage.fl", "std/sqlite.fl", "std/collection.fl", "std/form.fl") {
+		"std/browser.fl", "std/storage.fl", "std/sqlite.fl", "std/collection.fl", "std/form.fl", "std/http.fl", "std/json.fl", "std/time.fl") {
 		content := sha256.Sum256(mustEmbed(name))
 		hash.Write(content[:])
 	}

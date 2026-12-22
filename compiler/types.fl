@@ -41,6 +41,8 @@ extern fn permitted_push(scope: Int, lifetime: String) -> Bool
 extern fn permits_frame_list(node: Int) -> Bool
 extern fn host_entry(name: String) -> Bool
 extern fn server_function(name: String) -> Bool
+extern fn waiting_function(name: String) -> Bool
+extern fn use_start(name: String) -> Bool
 
 fn expect_type(node: Int, actual: String, expected: String) -> Bool {
   if actual == expected { true }
@@ -197,7 +199,7 @@ fn check_call(node: Int, scope: Int, expected: String) -> String {
     // The line's own call comes first and turns the marker to "arguments" before its arguments are checked.
     let line = local_type(scope, "!together")
     if line == "call" { set_local(scope, "!together", "arguments", "", false) }
-    if line == "arguments" and server_function(name) {
+    if line == "arguments" and (server_function(name) or waiting_function(name)) {
       fail_hint(node, name + " is called inside an argument in a together block, which would need its own round trip.", "Call " + name + " before the block and pass its result in.")
     }
     check_args(args, params, scope)
@@ -415,7 +417,9 @@ fn together_call(statement: Int) -> Int {
   if node_kind(call) != "call" {
     fail_hint(call, "Each line in a together block must call a server function directly.", "Handle the result with match or ? after the block.")
   }
-  if server_function(node_name(call)) == false {
+  if waiting_function(node_name(call)) {
+    use_start(node_name(call))
+  } else if server_function(node_name(call)) == false {
     fail_hint(call, node_name(call) + " is not a server function, so it can't go in a together block.", "Call it before or after the block.")
   }
   call

@@ -84,6 +84,8 @@ extern fn list_capacity(list: Int) -> Int
 extern fn column_by_name(list: Int, name: String) -> Column
 extern fn column_by_index(list: Int, index: Int) -> Column
 extern fn function_index(name: String) -> Int
+extern fn start_index(name: String) -> Int
+extern fn finish_index(name: String) -> Int
 extern fn intrinsic_index(name: String) -> Int
 extern fn array_item(kind: String) -> String
 extern fn array_access(name: String, kind: String) -> Access
@@ -574,6 +576,44 @@ fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
   else { emitter_error("No WebAssembly lowering for " + kind + ".") }
 }
 
+// Calls that wait, such as http_get, all start before the block waits for any of them. Until then each
+// name's slot holds the number of its started call. Other server functions run in their turn, for now.
+// The names stay visible after the block.
+fn emit_together(out: Int, body: Int, scope: Int) -> Bool {
+  var index = 0
+  while index < count(body) {
+    let statement = item(body, index)
+    let value = child(statement, "value")
+    let start = start_index(node_name(value))
+    if start >= 0 {
+      let args = group(value, "args")
+      var position = 0
+      while position < count(args) {
+        emit_node(out, item(args, position), scope, true)
+        position = position + 1
+      }
+      call(out, start)
+      let slot = allocate_slot(node_type(value))
+      slot_bind(scope, node_name(statement), slot, -1)
+      put(out, slot)
+    } else { emit_assign(out, statement, scope, false) }
+    index = index + 1
+  }
+  index = 0
+  while index < count(body) {
+    let statement = item(body, index)
+    let name = node_name(child(statement, "value"))
+    if start_index(name) >= 0 {
+      let started = slot_lookup(scope, node_name(statement))
+      get(out, started.index)
+      call(out, finish_index(name))
+      put(out, started.index)
+    }
+    index = index + 1
+  }
+  true
+}
+
 fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   let kind = node_kind(node)
   if kind == "return" {
@@ -583,8 +623,7 @@ fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   else if kind == "match" { emit_match(out, node, scope, wants_value) }
   else if kind == "assign" or kind == "let" or kind == "var" { emit_assign(out, node, scope, wants_value) }
   else if kind == "while" { emit_while(out, node, scope) }
-  // For now the calls run one after another. The names stay visible after the block.
-  else if kind == "together" { emit_block(out, group(node, "body"), scope, false) }
+  else if kind == "together" { emit_together(out, group(node, "body"), scope) }
   else if kind == "each" { emit_each(out, node, scope) }
   else if kind == "for" { emit_for(out, node, scope) }
   else if kind == "write" { emit_write(out, node, scope) }

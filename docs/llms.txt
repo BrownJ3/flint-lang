@@ -17,7 +17,7 @@ Run `flint check . --json` from the app directory (or run `./flint check <app> -
 - together { let a = load_a(x)
  let b = load_b(y) } makes 2 to 16 independent server calls; each line is let name = server_fn(args), args can't use names from the same block or call another server function, and the names are usable after the block. Handle typed errors after it with match or ?. It is not a transaction.
 - For sprite code, declare game storage with items = game List[Item](capacity), and frame storage with let scratch = List[Item](capacity) directly in each_frame. Iterate with items.each { |item| ... }; item field writes mutate the list. Web app records are passed as typed values.
-- Use # or // for comments. Imports are import std.browser, import std.form[Draft], import std.collection[Record], import std.storage[Record], and import std.sqlite[Record].
+- Use # or // for comments. Imports are import std.browser, import std.form[Draft], import std.collection[Record], import std.storage[Record], import std.sqlite[Record], import std.http, import std.json[Record], and import std.time.
 
 ## Built-ins and standard library
 
@@ -48,6 +48,23 @@ sqlite_bind(params: Array[String], value: String) -> Array[String]
 sqlite_query_params(sql: String, params: Array[String]) -> Array[Record]
 sqlite_get(key: String) -> Array[Record]
 sqlite_update(key: String, version_field: String, expected: String, record: Record) -> Bool
+
+std.http
+Server only. Calls other services. HttpResult is received(reply: HttpReply) for any HTTP code, or no_reply(reason: String) for a timeout, private address, or other failure; match both. HttpReply has code: Int and body: String. HttpHeader(name, value) sets a header. Requests stop after 3 seconds. Requests inside a server-side together block run at the same time. secret reads an environment variable; never return it to the browser.
+http_get(url: String) -> HttpResult
+http_post(url: String, body: String) -> HttpResult
+http_send(method: String, url: String, headers: Array[HttpHeader], body: String) -> HttpResult
+url_encode(value: String) -> String
+secret(name: String) -> String
+
+std.json
+Server only. import std.json[DayPlan] names its functions after the record, and can be imported once per record. day_plan_from_json gives an empty list when the text doesn't fit the type. Extra fields are ignored; missing or null fields don't fit.
+day_plan_from_json(text: String) -> Array[DayPlan]
+day_plan_to_json(value: DayPlan) -> String
+
+std.time
+Server only.
+wait_ms(ms: Int) -> Bool
 
 std.browser
 Browser only. element() creates an element and returns its ID. An empty ID asks the runtime to choose one. Mount into the existing root "app". attribute() and link() refuse javascript: URLs and return false.

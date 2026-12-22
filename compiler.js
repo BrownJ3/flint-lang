@@ -722,14 +722,17 @@ const Flint = (() => {
     let formBinding;
     for (const { token, module, record } of libraryImports) {
       if (!host) fail(token, 'Standard library imports need the hosted Flint runtime.');
-      if (seen.has(module)) fail(token, 'Duplicate import std.' + module + '.');
-      seen.add(module);
-      if (!['browser', 'storage', 'sqlite', 'form', 'collection'].includes(module)) fail(token, 'Unknown module std.' + module + '.');
+      // std.json names its functions after the record, so an app can import it for several.
+      const imported = module === 'json' && record ? module + '[' + record.value + ']' : module;
+      if (seen.has(imported)) fail(token, 'Duplicate import std.' + imported + '.');
+      seen.add(imported);
+      if (!['browser', 'storage', 'sqlite', 'form', 'collection', 'http', 'json', 'time'].includes(module)) fail(token, 'Unknown module std.' + module + '.');
       if (module === 'browser' && (record || target !== 'browser')) {
         fail(token, 'Use import std.browser without a type in browser code.');
       }
-      if (module === 'storage' || module === 'sqlite') {
-        if (target === 'browser') fail(token, 'std.' + module + ' can only be imported on the server.');
+      if (serverModules.has(module) && target === 'browser') fail(token, 'std.' + module + ' can only be imported on the server.');
+      if ((module === 'http' || module === 'time') && record) fail(token, 'Use import std.' + module + ' without a type.');
+      if (module === 'storage' || module === 'sqlite' || module === 'json') {
         if (!record || !records.some(entry => entry.token.value === record.value)) {
           fail(token, 'Use import std.' + module + '[Record] with a declared record type.');
         }
@@ -766,17 +769,26 @@ const Flint = (() => {
       }
       const text = library[module];
       if (typeof text !== 'string') fail(token, 'Standard library module std.' + module + ' is unavailable.');
-      const imported = parseSource(text).functions;
+      const added = parseSource(text);
+      // Problems in what a library adds point at the line that imports it.
+      const here = node => ({ ...node, token: { ...token, value: node.token.value } });
+      for (const entry of added.records) records.push({ ...here(entry), fields: entry.fields.map(here) });
+      for (const entry of added.choices) choices.push({ ...here(entry), fields: entry.fields.map(here) });
       const specialize = type => {
         if (!record) return type;
         if (module === 'form' && type === 'Labels') return formBinding.labels;
         if (type === 'Record') return record.value;
         return type === 'Array[Record]' ? 'Array[' + record.value + ']' : type;
       };
-      for (const fn of imported) {
+      const prefix = module === 'json' ? record.value.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').toLowerCase() : '';
+      for (const fn of added.functions) {
+        const name = fn.token.value;
         declarations.push({
           ...fn,
-          token: { ...token, value: fn.token.value },
+          token: { ...token, value: prefix ? name.replace('record', prefix) : name },
+          operation: prefix ? name : undefined,
+          // These spend their time waiting, so a together block starts them all before waiting for any.
+          waits: name === 'wait_ms' || name.startsWith('http_'),
           params: fn.params.map(param => ({ ...param, type: specialize(param.type) })),
           result: specialize(fn.result)
         });
@@ -929,6 +941,11 @@ const Flint = (() => {
       }
       operations[operation] = addImport('flint', operation + ':' + type, [{ type }, ...params], result, { kind: 'array_' + operation });
     }
+    function useStart(name) {
+      const signature = signatures.get(name);
+      signature.start ??= addImport('flint', 'start:' + name, signature.params, 'Int', { kind: 'start', field: name });
+      signature.finish ??= addImport('flint', 'finish:' + name, [{ type: 'Int' }], signature.result, { kind: 'finish', field: name });
+    }
     const arrayFunctions = new Set(['array_count', 'array_at', 'array_append']);
     function declare(name, signature, token) {
       if (signatures.has(name) || (hosted && arrayFunctions.has(name))) fail(token, 'Duplicate function or constructor ' + name + '.');
@@ -1008,7 +1025,7 @@ const Flint = (() => {
           declare(name, addBuiltin(name, fn.params, fn.result, { work: 'append' }), fn.token);
           continue;
         }
-        declare(name, addImport('host', name, fn.params, fn.result, { kind: 'external', token: fn.token }), fn.token);
+        declare(name, addImport('host', name, fn.params, fn.result, { kind: 'external', token: fn.token, operation: fn.operation, waits: fn.waits }), fn.token);
       }
     }
     functions.forEach(fn => {
@@ -1028,7 +1045,7 @@ const Flint = (() => {
       }
     }
     const checked = checkProgram?.({
-      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists, noteArrays, useArray,
+      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists, noteArrays, useArray, useStart,
       listDeclarations: new Map(lists.map(node => [node.token.value, { record: node.item.value, lifetime: 'game' }]))
     });
     const checkedTypes = checked?.types;
@@ -1053,6 +1070,7 @@ const Flint = (() => {
     ]);
     return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, formRecord: formBinding?.record, sqlite: seen.has('sqlite'), literals: hosted?.literals ?? [] };
   }
+  const serverModules = new Set(['storage', 'sqlite', 'http', 'json', 'time']);
   // The runtime and std.collection call these by name, so browser code may define them without calling them.
   const browserEntryPoints = ['mount', 'mount_failed', 'submit_form', 'submit_failed', 'collection_row'];
   function calledNames(tokens) {
@@ -1092,7 +1110,7 @@ const Flint = (() => {
       }
     }
     for (const entry of libraryImports) {
-      if (entry.module === 'storage' || entry.module === 'sqlite') lines[entry.token.line - 1] = '';
+      if (serverModules.has(entry.module)) lines[entry.token.line - 1] = '';
     }
     for (const fn of functions) {
       if (!fn.server) continue;

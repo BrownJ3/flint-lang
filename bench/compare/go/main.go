@@ -6,6 +6,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -75,7 +77,39 @@ func walk(rounds int32) int32 {
 	return total
 }
 
+type item struct {
+	ID    int32    `json:"id"`
+	Name  string   `json:"name"`
+	Price float64  `json:"price"`
+	Tags  []string `json:"tags"`
+}
+
+// Go keeps only two connections open to a service unless told otherwise.
+var client = &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{MaxIdleConns: 1024, MaxIdleConnsPerHost: 1024}}
+
+func itemName(id int32) string {
+	reply, err := client.Get(os.Getenv("SERVICE") + "?id=" + strconv.Itoa(int(id)))
+	if err != nil {
+		return err.Error()
+	}
+	defer reply.Body.Close()
+	var found item
+	if err := json.NewDecoder(reply.Body).Decode(&found); err != nil {
+		return err.Error()
+	}
+	return found.Name
+}
+
 func main() {
+	http.HandleFunc("POST /rpc/fetch", handle(func(id int32) any { return itemName(id) }))
+	http.HandleFunc("POST /rpc/fetch_two", handle(func(id int32) any {
+		var first, second string
+		var both sync.WaitGroup
+		both.Go(func() { first = itemName(id) })
+		both.Go(func() { second = itemName(id) })
+		both.Wait()
+		return first + " " + second
+	}))
 	http.HandleFunc("POST /rpc/request", handle(func(p point) any { return move(p) }))
 	http.HandleFunc("POST /rpc/records", handle(func(rounds int32) any { return records(rounds) }))
 	http.HandleFunc("POST /rpc/walk", handle(func(rounds int32) any { return walk(rounds) }))

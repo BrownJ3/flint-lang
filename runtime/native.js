@@ -106,7 +106,8 @@ function compileNative(server, browser, library, compilerSources, stages, memory
     recordTypes: Object.fromEntries(serverProgram.recordTypes),
     choiceTypes: Object.fromEntries([...serverProgram.choiceTypes].map(([name, cases]) => [name, Object.fromEntries(cases)])),
     layouts: serverProgram.layouts && Object.fromEntries(serverProgram.layouts),
-    imports: serverProgram.imports,
+    // A function a together block starts early also has start and finish imports, listed on their own.
+    imports: serverProgram.imports.map(({ start, finish, ...entry }) => entry),
     literals: serverProgram.literals
   };
   const browserTokens = withSourceLocation(() => compiler.tokenize(browser), server, browser, 0);

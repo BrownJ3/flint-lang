@@ -34,6 +34,7 @@ Save the fix and the page reloads with your saved records intact. [Try it yourse
 - **Server calls without plumbing.** Call a `server fn` from the browser. Flint checks the types on both sides and keeps the function body on the server.
 - **Typed outcomes.** A `match` must cover every outcome, and `?` returns a typed error early.
 - **Storage built in.** Save records to JSON files, or use SQLite for bound query parameters and edit-conflict detection.
+- **Calls to other services.** `http_get` returns a typed result you must handle, with time and size limits built in. A `together` block runs several at once.
 - **Ready for coding agents.** Every new app includes an `AGENTS.md` language reference, and `flint check --json` reports errors by line and column.
 
 ## Quickstart
@@ -80,6 +81,7 @@ The file holds the whole app and needs nothing else installed. [Build for anothe
 | --- | --- | --- |
 | [Hello](examples/hello) | A page calling a typed server function | `./flint dev examples/hello` |
 | [Feedback](feedback) | Typed forms, shared validation, live reload | `./flint dev feedback` |
+| [Compare Packages](examples/packages) | Two calls to npm at the same time | `./flint dev examples/packages` |
 | [Issue Tracker](issues) | SQLite, search, filtering, edit conflicts | `./flint dev issues` |
 
 ## Project status

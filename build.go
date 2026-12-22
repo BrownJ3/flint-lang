@@ -107,7 +107,12 @@ func writeBuiltApp(program, output string, app builtApp) (err error) {
 		return fmt.Errorf("%s already exists and is not a file; choose another name with -o", output)
 	} else if err == nil {
 		// Replace an earlier build, even a damaged or outdated one, but nothing else.
-		if app, err := readBuiltApp(output); app == nil && err == nil {
+		app, err := readBuiltApp(output)
+		var unusable unusableApp
+		if err != nil && !errors.As(err, &unusable) {
+			return err
+		}
+		if app == nil && err == nil {
 			return fmt.Errorf("%s already exists and isn't a built Flint app; choose another name with -o", output)
 		}
 	}
@@ -141,6 +146,11 @@ func writeBuiltApp(program, output string, app builtApp) (err error) {
 	return os.Rename(file.Name(), output)
 }
 
+// unusableApp is a Flint app that was damaged, or made by another version.
+type unusableApp string
+
+func (problem unusableApp) Error() string { return string(problem) }
+
 // readBuiltApp returns the app at the end of a program, or nil when there is none.
 func readBuiltApp(path string) (*builtApp, error) {
 	file, err := os.Open(path)
@@ -165,7 +175,7 @@ func readBuiltApp(path string) (*builtApp, error) {
 	}
 	size := binary.BigEndian.Uint64(ending)
 	if start < sha256.Size || size > uint64(start-sha256.Size) {
-		return nil, errors.New("this Flint app is damaged; build it again")
+		return nil, unusableApp("this Flint app is damaged; build it again")
 	}
 	content := make([]byte, size+sha256.Size)
 	if _, err := file.ReadAt(content, start-int64(len(content))); err != nil {
@@ -173,14 +183,14 @@ func readBuiltApp(path string) (*builtApp, error) {
 	}
 	content, saved := content[:size], content[size:]
 	if sum := sha256.Sum256(content); !bytes.Equal(sum[:], saved) {
-		return nil, errors.New("this Flint app is damaged; build it again")
+		return nil, unusableApp("this Flint app is damaged; build it again")
 	}
 	var app builtApp
 	if err := json.Unmarshal(content, &app); err != nil {
-		return nil, fmt.Errorf("this Flint app is damaged; build it again: %w", err)
+		return nil, unusableApp("this Flint app is damaged; build it again: " + err.Error())
 	}
 	if app.Flint != stageSources() {
-		return nil, errors.New("this app was compiled by a different version of Flint than the one inside it; rebuild both from the same version")
+		return nil, unusableApp("this app was compiled by a different version of Flint than the one inside it; rebuild both from the same version")
 	}
 	return &app, nil
 }

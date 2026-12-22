@@ -117,6 +117,8 @@ function typeBridge(context, fail) {
         const entry = signatures.get(name);
         return entry?.kind === 'remote' || Boolean(entry?.server && entry.body);
       },
+      waiting_function: name => signatures.get(name)?.waits ?? false,
+      use_start(name) { context.useStart(name); return true; },
       host_entry(name) {
         const target = signatures.get(name)?.token;
         return (gameLists.size + frameLists.size > 0) && (target?.kind === 'each_frame' || target?.value === 'init');

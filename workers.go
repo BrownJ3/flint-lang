@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -39,15 +40,17 @@ type requestWorkers struct {
 	code     wazero.CompilationCache
 	program  serverImage
 	backend  *storage
+	services *serviceClient
 	// memory reuses cleared buffers when values live in WebAssembly memory.
 	memory memoryPool
 }
 
 func startRequestWorkers(backend *storage, image json.RawMessage, count int) (*requestWorkers, error) {
 	pool := &requestWorkers{
-		cpu:     make(chan struct{}, count),
-		files:   make(chan struct{}, maxFileOperations),
-		backend: backend,
+		cpu:      make(chan struct{}, count),
+		files:    make(chan struct{}, maxFileOperations),
+		backend:  backend,
+		services: newServiceClient(os.Getenv("FLINT_HTTP_ALLOW")),
 	}
 	if err := json.Unmarshal(image, &pool.program); err != nil {
 		return nil, err
@@ -132,6 +135,13 @@ func (pool *requestWorkers) firstSlot(ctx context.Context) error {
 	case <-queued.Done():
 		return errRuntimeBusy
 	}
+}
+
+// waitFor frees the call's execution slot until a service answers.
+func (pool *requestWorkers) waitFor(ctx context.Context, binding wasmImport, args []json.RawMessage) serviceResult {
+	<-pool.cpu
+	defer func() { pool.cpu <- struct{}{} }()
+	return pool.request(ctx, binding, args)
 }
 
 // The Wasm stack stays on the request goroutine. Disk I/O frees its execution

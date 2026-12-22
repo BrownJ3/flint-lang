@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-//go:embed compiler.js hosted.js style.css runtime/browser.js runtime/native.js runtime/shell.html runtime/source.html runtime/dev.js starter/browser.fl starter/server.fl docs/llms.txt std/browser.fl std/storage.fl std/sqlite.fl std/form.fl std/collection.fl runtime/bootstrap.js compiler/lexer.fl compiler/expressions.fl compiler/program.fl compiler/types.fl runtime/typecheck.js compiler/wasm.fl runtime/codegen.js runtime/stages.json
+//go:embed compiler.js hosted.js style.css runtime/browser.js runtime/native.js runtime/shell.html runtime/source.html runtime/dev.js starter/browser.fl starter/server.fl docs/llms.txt std/browser.fl std/storage.fl std/sqlite.fl std/form.fl std/collection.fl std/http.fl std/json.fl std/time.fl runtime/bootstrap.js compiler/lexer.fl compiler/expressions.fl compiler/program.fl compiler/types.fl runtime/typecheck.js compiler/wasm.fl runtime/codegen.js runtime/stages.json
 var files embed.FS
 
 type asset struct {

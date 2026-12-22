@@ -35,8 +35,10 @@ type wasmSignature struct {
 type wasmImport struct {
 	wasmSignature
 	Module, Name, Kind, Field, CaseName string
-	Cases                               []string
-	Token                               struct {
+	// Operation is the library's own name for a function that is named after a record.
+	Operation string
+	Cases     []string
+	Token     struct {
 		Line, Column int
 		Value        string
 	}
@@ -82,6 +84,8 @@ type serverCall struct {
 	handled int
 	// function is what this call runs, for measureStack.
 	function api.Function
+	// tickets are the requests that together blocks in this call have started.
+	tickets []serviceTicket
 	// tails holds the buffer that each long joined string starts, up to the newest string in it.
 	tails map[*byte][]byte
 }
@@ -126,7 +130,7 @@ func abiType(name string) api.ValueType {
 func (pool *requestWorkers) link(ctx context.Context, runtime wazero.Runtime) (wazero.CompiledModule, error) {
 	builders := map[string]wazero.HostModuleBuilder{}
 	for _, binding := range pool.program.Imports {
-		if binding.Kind == "external" && !serverStorageBinding(binding.Name) {
+		if binding.Kind == "external" && !serverBinding(binding.operation()) {
 			return nil, &buildDiagnostic{
 				File: "server.fl", Line: binding.Token.Line, Column: binding.Token.Column,
 				EndColumn: binding.Token.Column + len(binding.Token.Value), Severity: "error",
@@ -156,9 +160,10 @@ func (pool *requestWorkers) link(ctx context.Context, runtime wazero.Runtime) (w
 	return runtime.CompileModule(ctx, pool.program.Bytes)
 }
 
-func serverStorageBinding(name string) bool {
-	switch name {
-	case "new_id", "utc_now", "storage_exists", "storage_write", "storage_list",
+func serverBinding(operation string) bool {
+	switch operation {
+	case "wait_ms", "http_get", "http_post", "http_send", "url_encode", "secret", "record_from_json", "record_to_json",
+		"new_id", "utc_now", "storage_exists", "storage_write", "storage_list",
 		"sqlite_exists", "sqlite_save", "sqlite_query", "sqlite_query_params", "sqlite_params", "sqlite_bind", "sqlite_get", "sqlite_update":
 		return true
 	default:
@@ -800,7 +805,10 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 		result = choice["value"]
 	case "get":
 		result = arg(0).(map[string]any)[binding.Field]
-	case "external":
+	case "finish":
+		call.measureStack()
+		return call.receive(ctx, binding, call.finish(ctx, stack[0]))
+	case "external", "start":
 		switch binding.Name {
 		case "sqlite_params":
 			return call.place(ctx, binding.Result, []any{arg(0)})
@@ -821,6 +829,13 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 				panic(err)
 			}
 		}
+		if binding.Kind == "start" {
+			return call.start(ctx, binding, raw)
+		}
+		if binding.waits() {
+			call.measureStack()
+			return call.receive(ctx, binding, call.pool.waitFor(ctx, binding, raw))
+		}
 		return call.place(ctx, binding.Result, call.external(ctx, binding, raw))
 	default:
 		panic("Unknown Flint import " + binding.Name)
@@ -839,11 +854,18 @@ func (call *serverCall) external(ctx context.Context, binding wasmImport, args [
 	call.measureStack()
 	var value any
 	var err error
-	if binding.Name == "new_id" || binding.Name == "utc_now" {
+	if result, handled := call.pool.service(ctx, binding, args); handled {
+		value, err = result.value, result.err
+	} else if binding.Name == "new_id" || binding.Name == "utc_now" {
 		value, err = call.pool.backend.operate(ctx, binding.Name, args)
 	} else {
 		value, err = call.pool.storageIO(ctx, binding.Name, args)
 	}
+	return call.checked(binding, value, err)
+}
+
+// checked makes sure a value from outside fits the type the compiled code expects.
+func (call *serverCall) checked(binding wasmImport, value any, err error) any {
 	if err != nil {
 		panic(err)
 	}

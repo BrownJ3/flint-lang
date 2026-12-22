@@ -1,6 +1,6 @@
 # Flint against Go, Elixir and Node
 
-`node bench/compare/run.js [runs] [server name]` runs the same server calls on each and prints a table. It needs Go, Node 24, and Elixir. The first run downloads the Elixir web server, Bandit, into a temporary folder. A full run of three passes takes about seven minutes.
+`node bench/compare/run.js [runs] [server name] [test name]` runs the same server calls on each and prints a table. It needs Go, Node 24, and Elixir. The first run downloads the Elixir web server, Bandit, into a temporary folder. A full run of three passes takes about ten minutes.
 
 ## Results, 2026-12-21
 
@@ -17,10 +17,21 @@ The middle of three passes on an Apple M2 Pro, on battery. Each server had 6 cor
 
 The "Flint now" column was measured again after the final fixes, on its own. "Before" is Flint's default server on the same day, before this work. With values in memory, which was optional then, it did 54,000 quick calls, 2,640 list reads, and 1,380 record calls a second.
 
+## Calling another service, 2026-12-22
+
+The middle of three passes on the same computer, plugged in. The other service answers after 50 ms with a small JSON record, which each server reads and checks. The delay sets the most any server can do: 20,000 and 10,000 calls a second.
+
+| Calls a second | Flint | Elixir | Go | Node, 6 processes | Node, 1 process |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 clients, one request each | 19,100 | 19,000 | 18,900 | 19,300 | 14,500 |
+| Memory | 205 MB | 293 MB | 115 MB | 1,778 MB | 491 MB |
+| 500 clients, two requests at once | 9,360 | 9,210 | 9,330 | 9,610 | 7,600 |
+
+Go's and Elixir's clients keep few connections open by default, so both are set to keep 1,024, as Flint does.
+
 ## Reading the results
 
 - **Waiting calls are level.** The delay sets the most any server can do: 20,000 and 10,000 calls a second.
 - **Quick calls are close to the client's limit.** It used 3 of its 4 cores for every server except single-process Node, so small differences here mean little.
 - **Go and Node can skip making the records,** because nothing keeps them. Elixir's compiler may skip part of the work too. Flint makes them all.
-- **The wait is added by the script.** Flint can't sleep yet, so `run.js` adds a wait to a temporary copy of the server. It gives up its execution slot the way a storage call does.
 - These are small calls on one laptop. They don't cover databases, large requests, or many-core servers.

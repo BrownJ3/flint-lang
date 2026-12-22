@@ -107,6 +107,8 @@ function outputBridge(context) {
       column_by_name: (list, name) => codeColumn(lists[list].fields.get(name)),
       column_by_index: (list, index) => codeColumn(fields[list][index]),
       function_index: name => signatures.get(name).index,
+      start_index: name => signatures.get(name).start?.index ?? -1,
+      finish_index: name => signatures.get(name).finish.index,
       intrinsic_index: name => hosted[name].index,
       array_item: kind => kind.slice('Array['.length, -1),
       array_access: (name, kind) => access(hosted.arrays.get(kind)[name.slice('array_'.length)]),

@@ -31,8 +31,16 @@ const functions = {
   '/rpc/request': [isPoint, p => p.x < 0 ? { case: 'stop', value: true } : { case: 'move', value: { x: (p.x + 1) | 0, y: p.y } }],
   '/rpc/records': [int, records],
   '/rpc/walk': [int, walk],
-  '/rpc/wait': [int, async ms => { await sleep(ms); return true; }]
+  '/rpc/wait': [int, async ms => { await sleep(ms); return true; }],
+  '/rpc/fetch': [int, itemName],
+  '/rpc/fetch_two': [int, async id => (await Promise.all([itemName(id), itemName(id)])).join(' ')]
 };
+
+// Node's own fetch keeps its connections open.
+async function itemName(id) {
+  const reply = await fetch(process.env.SERVICE + '?id=' + id, { signal: AbortSignal.timeout(3000) });
+  return (await reply.json()).name;
+}
 
 function serve() {
   http.createServer(async (request, response) => {

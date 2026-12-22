@@ -5,7 +5,9 @@ defmodule Compare do
   def start(_type, _args) do
     port = String.to_integer(System.fetch_env!("PORT"))
     server = {Bandit, plug: Compare.Router, ip: {127, 0, 0, 1}, port: port, startup_log: false}
-    Supervisor.start_link([server], strategy: :one_for_one)
+    # Finch keeps 50 connections to a service unless told otherwise.
+    client = {Finch, name: Compare.Finch, pools: %{default: [size: 1024]}}
+    Supervisor.start_link([client, server], strategy: :one_for_one)
   end
 end
 
@@ -43,7 +45,21 @@ defmodule Compare.Router do
     {:ok, true}
   end
 
+  defp run("fetch", id) when is_int(id), do: {:ok, item_name(id)}
+
+  defp run("fetch_two", id) when is_int(id) do
+    names = [Task.async(fn -> item_name(id) end), Task.async(fn -> item_name(id) end)] |> Task.await_many()
+    {:ok, Enum.join(names, " ")}
+  end
+
   defp run(_name, _argument), do: :error
+
+  defp item_name(id) do
+    request = Finch.build(:get, System.fetch_env!("SERVICE") <> "?id=" <> Integer.to_string(id))
+    {:ok, %{body: body}} = Finch.request(request, Compare.Finch, receive_timeout: 3000)
+    %{"name" => name} = JSON.decode!(body)
+    name
+  end
 
   defp records(i, rounds, total) when i >= rounds, do: total
 
