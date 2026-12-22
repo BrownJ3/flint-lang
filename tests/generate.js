@@ -14,16 +14,18 @@ function generateProgram(seed) {
     Pair: [['first', 'Int'], ['second', 'Float']],
     Nest: [['pair', 'Pair'], ['size', 'Float'], ['outcome', 'Outcome'], ['mixed', 'Mixed']],
     Twig: [['left', 'Tree'], ['right', 'Tree']],
-    Shelf: [['label', 'String'], ['pairs', 'Array[Pair]'], ['ratios', 'Array[Float]'], ['last', 'Outcome']]
+    Shelf: [['label', 'String'], ['pairs', 'Array[Pair]'], ['ratios', 'Array[Float]'], ['last', 'Outcome']],
+    Maybe: [['number', 'Int?'], ['ratio', 'Float?'], ['flag', 'Bool?'], ['words', 'String?'], ['pair', 'Pair?'], ['tree', 'Tree?'], ['ratios', 'Array[Float]?']]
   };
   const choices = {
-    Outcome: [['number', 'Int'], ['decimal', 'Float'], ['pair', 'Pair'], ['words', 'String'], ['yes', 'Bool']],
+    Outcome: [['number', 'Int'], ['decimal', 'Float'], ['pair', 'Pair'], ['words', 'String'], ['yes', 'Bool'], ['maybe', 'Float?']],
     Tree: [['leaf', 'Float'], ['branch', 'Twig']],
     Checked: [['good', 'Pair'], ['problem', 'Mixed']]
   };
   const scalars = ['Int', 'Float', 'Bool', 'String'];
-  const lists = ['Pair', 'Outcome', 'Tree', 'Float', 'Int', 'Bool', 'String', 'Array[Float]'].map(type => 'Array[' + type + ']');
-  const all = [...scalars, ...Object.keys(records), ...Object.keys(choices), ...lists];
+  const lists = ['Pair', 'Outcome', 'Tree', 'Float', 'Int', 'Bool', 'String', 'Array[Float]', 'Int?', 'Float?', 'Pair?'].map(type => 'Array[' + type + ']');
+  const optionals = [...scalars, 'Pair', 'Tree', 'Outcome', 'Array[Float]', 'Array[Pair]'].map(type => type + '?');
+  const all = [...scalars, ...optionals, ...Object.keys(records), ...Object.keys(choices), ...lists];
   // A tree usually ends at a leaf, so recursive values stay small.
   const anyCase = type => type === 'Tree' && random(4) ? choices.Tree[0] : pick(choices[type]);
   const functions = [];
@@ -39,6 +41,7 @@ function generateProgram(seed) {
     if (type === 'Float') return (random(2) ? '-' : '') + random(100) + '.' + pick(['0', '5', '125']);
     if (type === 'Bool') return pick(['true', 'false']);
     if (type === 'String') return pick(['""', '"a"', '"Adá"', '"🙂 ok"']);
+    if (type.endsWith('?')) return random(3) ? 'some(' + leaf(type.slice(0, -1), scope) + ')' : 'none';
     if (type.startsWith('Array[')) return '[]';
     if (records[type]) return type + '(' + records[type].map(([, kind]) => leaf(kind, scope)).join(', ') + ')';
     const [name, kind] = anyCase(type);
@@ -60,6 +63,22 @@ function generateProgram(seed) {
         return name + '(' + local + ') { ' + value(type, [...scope, { name: local, type: kind }], depth - 1) + ' }';
       }).join('\n') + '\n}';
     }
+    // Take an optional value apart both ways. A local has a known type, which none on its own does not.
+    const missing = scope.filter(local => local.type.endsWith('?'));
+    if (missing.length && random(4) === 0) {
+      const subject = pick(missing);
+      const local = 'm' + names++;
+      const arms = ['some(' + local + ') { ' + value(type, [...scope, { name: local, type: subject.type.slice(0, -1) }], depth - 1) + ' }',
+        'none { ' + next(type) + ' }'];
+      return 'match ' + subject.name + ' {\n' + (random(2) ? arms : arms.reverse()).join('\n') + '\n}';
+    }
+    const same = missing.filter(local => local.type === type + '?');
+    if (same.length && random(2)) return 'value_or(' + pick(same).name + ', ' + next(type) + ')';
+    if (type.endsWith('?')) {
+      const present = type.slice(0, -1);
+      const source = scope.filter(local => local.type === 'Array[' + present + ']');
+      return source.length && random(2) ? 'array_get(' + pick(source).name + ', ' + (random(4) - 1) + ')' : 'some(' + next(present) + ')';
+    }
     // Read an item only when the list is long enough, because a bad position stops the call.
     const held = scope.filter(local => local.type === 'Array[' + type + ']');
     if (held.length && random(2)) {
@@ -68,7 +87,7 @@ function generateProgram(seed) {
       return '(if array_count(' + list + ') > ' + index + ' { array_at(' + list + ', ' + index + ') } else { ' + next(type) + ' })';
     }
     if (type === 'Int' && random(4) === 0) {
-      const counted = scope.filter(local => local.type.startsWith('Array['));
+      const counted = scope.filter(local => local.type.startsWith('Array[') && !local.type.endsWith('?'));
       if (counted.length) return 'array_count(' + pick(counted).name + ')';
     }
     if (type === 'Int') return '(' + next('Int') + ' ' + pick(['+', '-', '*']) + ' ' + next('Int') + ')';
@@ -124,8 +143,10 @@ function generateProgram(seed) {
     if (type === 'Float') return pick([0.5, -2.25, 1e100, random(1000) / 8]);
     if (type === 'Bool') return random(2) === 1;
     if (type === 'String') return pick(['', 'a', 'Zoë 🙂', 'line\nbreak']);
+    if (type.endsWith('?')) return random(3) ? input(type.slice(0, -1)) : null;
     if (type.startsWith('Array[')) return Array.from({ length: random(4) }, () => input(type.slice(6, -1)));
-    if (records[type]) return Object.fromEntries(records[type].map(([name, kind]) => [name, input(kind)]));
+    if (records[type]) return Object.fromEntries(records[type].map(([name, kind]) => [name, input(kind)])
+      .filter(([, given]) => given !== null || random(2)));
     const [name, kind] = anyCase(type);
     return { case: name, value: input(kind) };
   }

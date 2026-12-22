@@ -46,6 +46,16 @@ const FlintHosted = (() => {
       // value enters or leaves the call.
       function place(type, value) {
         if (!program.layouts) return store(type, value);
+        if (type.endsWith('?')) {
+          const present = type.slice(0, -1);
+          if (value === null) return 0;
+          const stored = place(present, value);
+          if (!boxed(present)) return stored;
+          const address = instance.exports['flint:allocate'](8);
+          if (present === 'Float') memory().setFloat64(address, stored, true);
+          else memory().setInt32(address, stored, true);
+          return address;
+        }
         const element = program.arrays.get(type);
         if (element) {
           if (!value.length) return 0;
@@ -81,6 +91,9 @@ const FlintHosted = (() => {
         const field = layout.fields[memory().getInt32(address, true)];
         return Object.freeze({ case: field.name, value: read(field) });
       }
+      // Inside a call a missing optional is 0. Numbers, Bools, and lists can also be 0, so an optional one
+      // is held in a box.
+      const boxed = type => ['Int', 'Float', 'Bool'].includes(type) || type.startsWith('Array[');
       function put(type, value) {
         if (type === 'String' && strings.has(value)) return strings.get(value);
         const handle = handles.push({ type, value });
@@ -90,6 +103,11 @@ const FlintHosted = (() => {
       function decode(type, value) {
         if (type === 'Int' || type === 'Float') return value;
         if (type === 'Bool') return value !== 0;
+        if (type.endsWith('?')) {
+          if (value === 0) return null;
+          const present = type.slice(0, -1);
+          if (!boxed(present)) return decode(present, value);
+        }
         if (program.layouts && type !== 'String') return value;
         if (value === 0 && program.arrays.has(type)) return { items: [], length: 0 };
         const entry = handles[value - 1];
@@ -100,6 +118,11 @@ const FlintHosted = (() => {
       function store(type, value) {
         if (type === 'Int' || type === 'Float') return value;
         if (type === 'Bool') return Number(value);
+        if (type.endsWith('?')) {
+          if (value === null) return 0;
+          const present = type.slice(0, -1);
+          if (!boxed(present)) return store(present, value);
+        }
         return put(type, value);
       }
       // Inside a call a list is { items, length }. Lists built by appending share items, and each sees
@@ -111,6 +134,11 @@ const FlintHosted = (() => {
       }
       // Copy a value out of the call as plain frozen data.
       function reveal(type, value) {
+        if (type.endsWith('?')) {
+          const present = type.slice(0, -1);
+          if (value === null) return null;
+          return program.layouts && boxed(present) ? readAt(present, value) : reveal(present, value);
+        }
         const element = program.arrays.get(type);
         if (element && program.layouts) {
           const size = element === 'Float' ? 8 : 4;
@@ -132,6 +160,7 @@ const FlintHosted = (() => {
       }
       // Check a value from outside the call and return it in the form used inside.
       function check(type, value, path) {
+        if (type.endsWith('?')) return value === null ? null : check(type.slice(0, -1), value, path);
         if (type === 'Int' && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return value;
         if (type === 'Float' && typeof value === 'number' && Number.isFinite(value)) return value;
         if (type === 'Bool' && typeof value === 'boolean') return value;
@@ -149,10 +178,13 @@ const FlintHosted = (() => {
           return Object.freeze({ case: value.case, value: check(variant.type, value.value, path + '.value') });
         }
         const fields = program.recordTypes.get(type);
+        // An optional field may be left out, so adding one keeps older data readable.
+        const absent = field => field.type.endsWith('?') && !Object.hasOwn(value, field.token.value);
         if (fields && value && typeof value === 'object' && !Array.isArray(value) &&
-            Object.keys(value).length === fields.length) {
+            Object.keys(value).length + fields.filter(absent).length === fields.length) {
           return Object.freeze(Object.fromEntries(fields.map(field => {
             const key = field.token.value;
+            if (absent(field)) return [key, null];
             if (!Object.hasOwn(value, key)) throw new TypeErrorAtBoundary(path + '.' + key, field.type);
             return [key, check(field.type, value[key], path + '.' + key)];
           })));
@@ -196,6 +228,7 @@ const FlintHosted = (() => {
             case 'array_at':
               if (args[1] < 0 || args[1] >= args[0].length) throw new RangeError('Flint array index is out of bounds.');
               return store(entry.result, args[0].items[args[1]]);
+            case 'some': case 'value': return store(entry.result, args[0]);
             case 'new':
               return put(entry.result, Object.freeze(Object.fromEntries(
                 entry.params.map((param, index) => [param.token.value, args[index]])

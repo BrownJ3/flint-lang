@@ -23,7 +23,7 @@ On a Mac, a built app runs but fails strict signature checks, because the app is
 
 ## Windows
 
-Flint compiles for Windows, but nobody has run it there yet. The `flint` launcher is a shell script, so build and run the program directly:
+The automatic tests pass on Windows, but nobody has used Flint by hand there yet. The `flint` launcher is a shell script, so build and run the program directly:
 
 ```sh
 go build -trimpath -o bin/flint.exe .
@@ -68,7 +68,7 @@ SQLite uses write-ahead logging, separate read connections, and one writer. Read
 
 In browser code, write `import std.browser` to use DOM and event functions such as `element`, `set_text`, `on_submit`, and `document_title`. The definitions are in [std/browser.fl](../std/browser.fl).
 
-For a typed browser form, import `std.form[MyRecord]`. The compiler generates `MyRecordLabels` with one string label per member in declaration order. Pass those labels to `bind_form(parent, id, labels, button_text)`. The runtime renders the controls and passes a `MyRecord` to `fn submit_form(input: MyRecord) -> Bool`. This prototype binds one record type per page and supports `String`, `Int`, `Float`, and `Bool` fields. [The feedback walkthrough](../feedback/README.md#add-a-required-field) shows what happens when the record changes.
+For a typed browser form, import `std.form[MyRecord]`. The compiler generates `MyRecordLabels` with one string label per member in declaration order. Pass those labels to `bind_form(parent, id, labels, button_text)`. The runtime renders the controls and passes a `MyRecord` to `fn submit_form(input: MyRecord) -> Bool`. This prototype binds one record type per page and supports `String`, `Int`, `Float`, and `Bool` fields. `String?`, `Int?`, and `Float?` fields may be left blank, which gives `none`. [The feedback walkthrough](../feedback/README.md#add-a-required-field) shows what happens when the record changes.
 
 For a list with editing, import `std.collection[Entry]` alongside `std.browser` and a typed form. The entry needs `id: String` and `draft` of the form's record type. Define `fn collection_row(parent: String, entry: Entry) -> Bool` to render one row. The library provides `collection_render` for the list, `collection_open` to populate the selected record, and `collection_after_save` to clear a create form or refill an edit form. The app owns the list query and save handler. See [Flint Issues](../issues/README.md).
 
@@ -83,10 +83,12 @@ The declarations live in [std/storage.fl](../std/storage.fl). An `extern fn` dec
 On the server, `import std.sqlite[MyRecord]` opens an embedded SQLite database at `data/app.sqlite3` by default. One app database stores one imported record type. Flint creates the `records` table with an `id` text primary key and a `record` JSON text column. The first startup imports legacy JSON records from the same directory in one transaction and keeps the original files.
 
 - `sqlite_exists(key: String) -> Bool` checks the key. `sqlite_save(key: String, record: MyRecord) -> Bool` inserts or updates a record. Both bind the key as a parameter.
-- `sqlite_get(key: String) -> Array[MyRecord]` reads a record by key and returns an empty array when the key is absent.
+- `sqlite_find(key: String) -> MyRecord?` reads a record by key and returns `none` when the key is absent. `sqlite_get(key: String) -> Array[MyRecord]` does the same with a list.
 - `sqlite_update(key: String, version_field: String, expected: String, record: MyRecord) -> Bool` updates an existing record atomically if its version field matches the expected string. The replacement record must carry a new version string. A stale or missing record returns `false`.
 - `sqlite_query(sql: String) -> Array[MyRecord]` runs a read-only SQL statement that returns a single JSON column of records. Use app-defined SQL such as `SELECT record FROM records WHERE json_extract(record, '$.draft.closed') = 0`. Use `sqlite_query_params(sql: String, params: Array[String]) -> Array[MyRecord]` to bind text values separately from the SQL. Use `sqlite_params(value)` for the first value and `sqlite_bind(params, value)` to return a new array with one more value. The array is bound in order to placeholders such as `?1` and `?2`. Keep the SQL fixed in the app and pass user-entered strings as values.
 - `new_id()` and `utc_now()` are available with the SQLite import.
+
+To add a field to a record that already has saved rows, make it optional. Old rows read as `none`. `flint check` can't see saved data, so a new required field passes the check and then every old row fails to load.
 
 See [std/sqlite.fl](../std/sqlite.fl) and [the issue tracker’s server](../issues/server.fl).
 
@@ -111,9 +113,10 @@ choice ForecastResult {
 server fn forecast(city: String) -> ForecastResult {
   match http_get("https://weather.example/today?city=" + url_encode(city)) {
     received(reply) {
-      let found = forecast_from_json(reply.body)
-      if array_count(found) == 1 { ready(array_at(found, 0)) }
-      else { unavailable("The weather service sent something unexpected.") }
+      match forecast_from_json(reply.body) {
+        some(forecast) { ready(forecast) }
+        none { unavailable("The weather service sent something unexpected.") }
+      }
     }
     no_reply(reason) { unavailable("The weather service isn't answering.") }
   }
@@ -126,7 +129,7 @@ server fn forecast(city: String) -> ForecastResult {
 - `url_encode(value: String) -> String` makes a value safe to put in an address.
 - `secret(name: String) -> String` reads a key from the server's environment. If it isn't set, the call fails and the server's log names it. Browser code can't call it. Don't return a key from a server function.
 
-`import std.json[Forecast]` adds `forecast_from_json(text: String) -> Array[Forecast]` and `forecast_to_json(value: Forecast) -> String`. A record named `DayPlan` gets `day_plan_from_json`. Import it once for each record you need. Reading returns an empty list when the text isn't JSON, is over 1 MB, or doesn't fit the type. Extra fields are ignored, but every field in the type must be there and can't be null. An `Int` holds up to 2,147,483,647, so a service's larger numbers don't fit.
+`import std.json[Forecast]` adds `forecast_from_json(text: String) -> Forecast?` and `forecast_to_json(value: Forecast) -> String`. A record named `DayPlan` gets `day_plan_from_json`. Import it once for each record you need. Reading returns `none` when the text isn't JSON, is over 1 MB, or doesn't fit the type. Extra fields are ignored. A field the service may leave out or send as null needs an optional type, such as `high: Float?`. An `Int` holds up to 2,147,483,647, so a service's larger numbers don't fit.
 
 `import std.time` adds `wait_ms(ms: Int) -> Bool`, which waits without using the processor.
 

@@ -22,10 +22,9 @@ import std.json[Item]
 fn item_name(result: HttpResult) -> String {
   match result {
     received(reply) {
-      let items = item_from_json(reply.body)
-      if array_count(items) == 0 { "bad reply" } else {
-        let item = array_at(items, 0)
-        item.name
+      match item_from_json(reply.body) {
+        some(item) { item.name }
+        none { "bad reply" }
       }
     }
     no_reply(reason) { reason }

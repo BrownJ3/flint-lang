@@ -76,8 +76,9 @@ function bindForm(parent, id, labels, caption) {
       label.append(input, labels[name]);
     } else {
       label.className = 'device';
-      input.type = type === 'String' ? 'text' : 'number';
-      if (type === 'Float') input.step = 'any';
+      const kind = type.replace('?', '');
+      input.type = kind === 'String' ? 'text' : 'number';
+      if (kind === 'Float') input.step = 'any';
       label.append(labels[name], input);
     }
     form.append(label);
@@ -101,11 +102,15 @@ function bindForm(parent, id, labels, caption) {
 
     const values = [];
     for (const [name, { input, type }] of fields) {
-      if (type === 'Bool') values.push([name, input.checked]);
-      else if (type === 'String') values.push([name, input.value]);
+      const kind = type.replace('?', '');
+      // A number field also reads as blank when it holds something that isn't a number.
+      const blank = input.value.trim() === '' && !input.validity.badInput;
+      if (kind !== type && blank) values.push([name, null]);
+      else if (type === 'Bool') values.push([name, input.checked]);
+      else if (kind === 'String') values.push([name, input.value]);
       else {
         const number = input.valueAsNumber;
-        if (type === 'Int' && (!Number.isInteger(number) || number < -2147483648 || number > 2147483647)) {
+        if (kind === 'Int' && (!Number.isInteger(number) || number < -2147483648 || number > 2147483647)) {
           boundFieldError(binding, name, 'Enter a whole number.');
           return;
         }
@@ -150,7 +155,7 @@ const dom = {
     if (!binding) return false;
     for (const [name, { input, type }] of binding.fields) {
       if (type === 'Bool') input.checked = record[name];
-      else input.value = String(record[name]);
+      else input.value = String(record[name] ?? '');
       input.removeAttribute('aria-invalid');
     }
     return true;

@@ -349,22 +349,23 @@ func (binding wasmImport) operation() string {
 	return binding.Name
 }
 
-// fromJSON returns a list with the one record in the text, or an empty list when it doesn't fit the type.
-func (image *serverImage) fromJSON(list, text string) []any {
+// fromJSON returns the record in the text, or nothing when the text doesn't fit the type.
+func (image *serverImage) fromJSON(kind, text string) any {
 	var value any
-	if len(text) > maxJSONText || json.Unmarshal([]byte(text), &value) != nil {
-		return []any{}
+	if len(text) > maxJSONText || json.Unmarshal([]byte(text), &value) != nil || value == nil {
+		return nil
 	}
-	kind := image.Arrays[list]
+	kind, _ = optional(kind)
 	record, invalid := image.validate(kind, image.known(kind, value), kind)
 	if invalid != nil {
-		return []any{}
+		return nil
 	}
-	return []any{record}
+	return record
 }
 
 // known drops the fields a type doesn't have. Services add fields over time, and that shouldn't break an app.
 func (image *serverImage) known(kind string, value any) any {
+	kind = strings.TrimSuffix(kind, "?")
 	if element, ok := image.Arrays[kind]; ok {
 		if entries, ok := value.([]any); ok {
 			for i := range entries {
@@ -388,7 +389,9 @@ func (image *serverImage) known(kind string, value any) any {
 	}
 	if name, ok := record["case"].(string); ok {
 		if variant, ok := image.ChoiceTypes[kind][name]; ok {
-			record["value"] = image.known(variant.Type, record["value"])
+			if found, ok := record["value"]; ok {
+				record["value"] = image.known(variant.Type, found)
+			}
 		}
 	}
 	return record

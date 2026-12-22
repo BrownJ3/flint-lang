@@ -110,8 +110,10 @@ function outputBridge(context) {
       start_index: name => signatures.get(name).start?.index ?? -1,
       finish_index: name => signatures.get(name).finish.index,
       intrinsic_index: name => hosted[name].index,
-      array_item: kind => kind.slice('Array['.length, -1),
+      array_item: kind => kind.startsWith('Array[') && kind.endsWith(']') ? kind.slice('Array['.length, -1) : '',
       array_access: (name, kind) => access(hosted.arrays.get(kind)[name.slice('array_'.length)]),
+      optional_type: kind => kind.endsWith('?'),
+      optional_access: (operation, kind) => access(hosted.optionals.get(kind)[operation]),
       field_access: (kind, name) => access(hosted.records.get(kind).get(name)),
       propagation_info(handle) {
         const node = nodes[handle];

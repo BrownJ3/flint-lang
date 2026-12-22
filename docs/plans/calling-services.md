@@ -8,10 +8,10 @@ Status: built on 2026-12-22, on macOS. How to use it is in the [runtime referenc
 - **Reading JSON is separate,** in `std.json`. An app can import it for several records, so it can call services with different replies.
 - **Headers are a third function,** `http_send`, which also takes the method.
 - **The value function is `url_encode`,** the name browser code already uses.
+- **Reading JSON returns an optional record.** The first build returned a list with one record or none, because optional values came later ([plan](lists-and-optionals.md)).
 
 ## Not done
 
-- Reading fields that can be missing or null. This needs optional values ([plan](lists-and-optionals.md)).
 - Whole numbers over 2,147,483,647, which some services use as IDs.
 - Reading reply headers, sending files, and streaming.
 - Your own server functions still run one after another in a server-side `together` block.

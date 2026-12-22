@@ -32,14 +32,19 @@ fn end_line(cursor: Int) -> Int {
 }
 
 fn parse_type(cursor: Int) -> ParsedType {
-  let next = require_kind(cursor, "name", "a type")
-  let name = token_value(cursor)
+  var next = require_kind(cursor, "name", "a type")
+  var name = token_value(cursor)
   if name == "Array" {
     let item = parse_type(expect_token(next, "["))
-    ParsedType("Array[" + item.name + "]", expect_token(item.next, "]"))
-  } else {
-    ParsedType(name, next)
+    name = "Array[" + item.name + "]"
+    next = expect_token(item.next, "]")
   }
+  if token_kind(next) == "?" {
+    name = name + "?"
+    next = next + 1
+    if token_kind(next) == "?" { syntax_error(next, "An optional type can't hold another optional. Use one ?.") }
+  }
+  ParsedType(name, next)
 }
 
 fn parse_args(cursor: Int) -> ParsedExpression { parse_items(cursor, ")") }
@@ -141,9 +146,13 @@ fn parse_match(cursor: Int) -> ParsedExpression {
   while token_kind(next) != "}" {
     let tag = next
     next = require_kind(tag, "name", "a case name")
-    let binding = expect_token(next, "(")
-    next = require_kind(binding, "name", "a case variable")
-    next = expect_token(next, ")")
+    var binding = -1
+    // Only none has no value to name.
+    if token_value(tag) != "none" or token_kind(next) == "(" {
+      binding = expect_token(next, "(")
+      next = require_kind(binding, "name", "a case variable")
+      next = expect_token(next, ")")
+    }
     let body = braced_block(next)
     append_node(cases, syntax("case", tag, binding, body.node, -1))
     next = skip_lines(body.next)

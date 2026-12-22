@@ -64,3 +64,13 @@ func TestCheckReportsAppDiagnosticsWithoutStartingRuntime(t *testing.T) {
 		t.Fatalf("incorrect text diagnostic: %q", output)
 	}
 }
+
+// Every app in the repository has to keep compiling when the language or a library changes.
+func TestAppsInTheRepositoryPassCheck(t *testing.T) {
+	for _, app := range []string{"starter", "feedback", "issues", "examples/hello", "examples/packages", "bench/compare/app"} {
+		var output, problems bytes.Buffer
+		if err := checkApp([]string{app}, &output, &problems); err != nil {
+			t.Errorf("%s: %v\n%s%s", app, err, output.String(), problems.String())
+		}
+	}
+}

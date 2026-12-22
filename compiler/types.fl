@@ -13,6 +13,8 @@ extern fn remember_type(node: Int, kind: String) -> Bool
 extern fn node_annotation(node: Int) -> String
 extern fn note_type(kind: String) -> Bool
 extern fn use_array(kind: String, operation: String) -> Bool
+extern fn use_optional(kind: String, operation: String) -> Bool
+extern fn optional_item(kind: String) -> String
 extern fn signature_type(name: String) -> String
 extern fn signature_parameters(name: String) -> Int
 extern fn parameter_type(parameter: Int) -> String
@@ -46,15 +48,27 @@ extern fn use_start(name: String) -> Bool
 
 fn expect_type(node: Int, actual: String, expected: String) -> Bool {
   if actual == expected { true }
-  else { fail_type(node, "Expected " + expected + ", got " + actual + ".") }
+  else {
+    let message = "Expected " + expected + ", got " + actual + "."
+    if optional_item(actual) == expected {
+      fail_hint(node, message, "This value may be missing. Handle that with match or value_or(value, fallback).")
+    } else if optional_item(expected) == actual {
+      fail_hint(node, message, "Wrap the value with some(value).")
+    } else { fail_type(node, message) }
+  }
 }
+
+fn is_optional(kind: String) -> Bool { optional_item(kind) != "" }
 
 fn numeric(kind: String) -> Bool { kind == "Int" or kind == "Float" }
 
 fn check_declared(node: Int, kind: String) -> Bool {
   let item = array_element(kind)
+  let present = optional_item(kind)
   if hosted_types() and item != "" {
     check_declared(node, item)
+  } else if hosted_types() and present != "" {
+    check_declared(node, present)
   } else if numeric(kind) or kind == "Bool" or (hosted_types() and (kind == "String" or declared_type(kind))) {
     true
   } else {
@@ -68,7 +82,9 @@ fn name_bound(scope: Int, name: String) -> Bool {
 
 fn bind_local(scope: Int, node: Int, kind: String, record: String, mutable: Bool) -> Bool {
   let name = node_name(node)
-  if name_bound(scope, name) {
+  if name == "none" and hosted_types() {
+    fail_type(node, "none is the missing optional value, so it can't be used as a name.")
+  } else if name_bound(scope, name) {
     fail_type(node, "Duplicate name " + name + ".")
   } else {
     set_local(scope, name, kind, record, mutable)
@@ -155,6 +171,7 @@ fn check_for(node: Int, scope: Int, wants_value: Bool) -> String {
   let value = node_child(node, "value")
   let kind = check_node(value, scope, true, "")
   if kind == "!return" { fail_type(value, "A for loop needs a list to visit.") }
+  if is_optional(kind) { fail_missing(value, kind) }
   let element = array_element(kind)
   if element == "" { fail_hint(value, "for needs a list, got " + kind + ".", "Loop over an Array value, or use while to count.") }
   use_array(kind, "count")
@@ -165,24 +182,57 @@ fn check_for(node: Int, scope: Int, wants_value: Bool) -> String {
   ""
 }
 
+// Check a call to a function that works on any optional type, and return its result.
+fn check_some(node: Int, args: Int, scope: Int, expected: String) -> String {
+  if group_size(args) != 1 { fail_type(node, "Wrong argument count for some.") }
+  let value = group_item(args, 0)
+  let wanted = optional_item(expected)
+  let actual = check_node(value, scope, true, wanted)
+  if actual == "!return" { fail_type(value, "some needs a value.") }
+  if is_optional(actual) { fail_hint(value, "This value is already optional.", "Use it without some.") }
+  if wanted != "" { expect_type(value, actual, wanted) }
+  use_optional(actual + "?", "some")
+  actual + "?"
+}
+
+fn check_value_or(node: Int, args: Int, scope: Int) -> String {
+  if group_size(args) != 2 { fail_type(node, "Wrong argument count for value_or.") }
+  let value = group_item(args, 0)
+  let kind = check_node(value, scope, true, "")
+  let present = optional_item(kind)
+  if present == "" { fail_hint(value, "value_or needs an optional value, got " + kind + ".", "This value is never missing, so use it directly.") }
+  let fallback = group_item(args, 1)
+  expect_type(fallback, check_node(fallback, scope, true, present), present)
+  use_optional(kind, "value")
+  present
+}
+
 fn check_call(node: Int, scope: Int, expected: String) -> String {
   let name = node_name(node)
   let args = node_group(node, "args")
+  if hosted_types() and name == "some" { return check_some(node, args, scope, expected) }
+  if hosted_types() and name == "value_or" { return check_value_or(node, args, scope) }
   if hosted_types() and name == "array_append" { return check_append(node, args, scope, expected) }
-  if hosted_types() and (name == "array_count" or name == "array_at") {
-    let indexed = name == "array_at"
+  if hosted_types() and (name == "array_count" or name == "array_at" or name == "array_get") {
+    let indexed = name != "array_count"
     let arity = if indexed { 2 } else { 1 }
     if group_size(args) != arity {
       fail_type(node, "Wrong argument count for " + name + ".")
     }
     let kind = check_node(group_item(args, 0), scope, true, "")
+    if is_optional(kind) { fail_missing(group_item(args, 0), kind) }
     let item = array_element(kind)
     if item == "" { fail_type(node, "Expected an Array as the first argument.") }
     use_array(kind, if indexed { "at" } else { "count" })
     if indexed {
       let index = group_item(args, 1)
       expect_type(index, check_node(index, scope, true, ""), "Int")
-      item
+      if name == "array_get" {
+        if is_optional(item) { fail_hint(node, "array_get can't read a list of optional values.", "Check the index against array_count, then use array_at.") }
+        use_array(kind, "count")
+        use_optional(item + "?", "some")
+        item + "?"
+      } else { item }
     } else { "Int" }
   } else {
     if host_entry(name) { fail_type(node, "The host calls init and frame.") }
@@ -207,11 +257,17 @@ fn check_call(node: Int, scope: Int, expected: String) -> String {
   }
 }
 
+fn fail_missing(node: Int, kind: String) -> Bool {
+  fail_hint(node, "This " + kind + " value may be missing, so it can't be used directly.", "Handle that with match or value_or(value, fallback).")
+}
+
 fn check_binary(node: Int, scope: Int) -> String {
   let left = node_child(node, "left")
   let right = node_child(node, "right")
   let a = check_node(left, scope, true, "")
+  if is_optional(a) { fail_missing(left, a) }
   let b = check_node(right, scope, true, "")
+  if is_optional(b) { fail_missing(right, b) }
   let op = node_name(node)
   if op == "and" or op == "or" {
     expect_type(left, a, "Bool")
@@ -262,8 +318,9 @@ fn seen_case(cases: Int, tag: String, before: Int) -> Bool {
 
 fn check_match(node: Int, scope: Int, wants_value: Bool, expected: String) -> String {
   let subject = check_node(node_child(node, "value"), scope, true, "")
+  let present = optional_item(subject)
   let declared = choice_cases(subject)
-  if declared < 0 { fail_hint(node, "Match needs a choice value.", choice_hint(subject)) }
+  if declared < 0 and present == "" { fail_hint(node, "Match needs a choice value.", choice_hint(subject)) }
   let arms = node_group(node, "cases")
   var index = 0
   var result = "!return"
@@ -273,11 +330,18 @@ fn check_match(node: Int, scope: Int, wants_value: Bool, expected: String) -> St
     let arm = group_item(arms, index)
     let tag = node_child(arm, "tag")
     let name = node_name(tag)
-    let payload = case_type(subject, name)
-    if payload == "" { fail_hint(tag, "Unknown case " + name + " for " + subject + ".", choice_hint(subject)) }
+    let payload = if present == "" { case_type(subject, name) } else if name == "some" { present } else { "" }
+    let empty = present != "" and name == "none"
+    if payload == "" and empty == false { fail_hint(tag, "Unknown case " + name + " for " + subject + ".", choice_hint(subject)) }
     if seen_case(arms, name, index) { fail_type(tag, "Duplicate case " + name + ".") }
     let inner = fresh_scope(scope)
-    bind_local(inner, node_child(arm, "binding"), payload, "", false)
+    let binding = node_child(arm, "binding")
+    if empty {
+      if binding >= 0 { fail_hint(binding, "none has no value to name.", "Write none { ... }.") }
+    } else {
+      if binding < 0 { fail_type(tag, "Name the value of this case, as in " + name + "(value).") }
+      bind_local(inner, binding, payload, "", false)
+    }
     let hint = if expected == "" and result != "!return" { result } else { expected }
     let actual = check_block(node_group(arm, "body"), inner, wants_value, tag, hint)
     if actual != "!return" {
@@ -291,7 +355,14 @@ fn check_match(node: Int, scope: Int, wants_value: Bool, expected: String) -> St
   }
   var missing = ""
   index = 0
-  while index < group_size(declared) {
+  if present != "" {
+    use_optional(subject, "value")
+    if seen_case(arms, "some", group_size(arms)) == false { missing = "some" }
+    if seen_case(arms, "none", group_size(arms)) == false {
+      if missing == "" { missing = "none" } else { missing = "some, none" }
+    }
+  }
+  while present == "" and index < group_size(declared) {
     let name = node_name(group_item(declared, index))
     if seen_case(arms, name, group_size(arms)) == false {
       if missing == "" { missing = name } else { missing = missing + ", " + name }
@@ -319,6 +390,7 @@ fn check_field(node: Int, scope: Int, write: Bool) -> String {
   if record == "" and write == false and hosted_types() {
     let kind = local_type(scope, name)
     if pending(kind) { fail_pending(node, name) }
+    if is_optional(kind) { fail_missing(node, kind) }
     if record_fields(kind) >= 0 { record = kind }
     if node_name(member) == "length" {
       if kind == "String" {
@@ -526,6 +598,13 @@ fn check_value(node: Int, scope: Int, wants_value: Bool, wanted: String) -> Stri
     value
   } else if kind == "read" {
     if local_record(scope, name) != "" { fail_type(node, "Copy a scalar field instead of a list item.") }
+    if name == "none" and hosted_types() {
+      if is_optional(wanted) == false {
+        if wanted != "" { fail_type(node, "Expected " + wanted + ", got none.") }
+        fail_hint(node, "This none needs a type.", "Write let name: Type? = none or use it where the type is known. To check for a missing value, use match.")
+      }
+      return wanted
+    }
     let value = local_type(scope, name)
     if value == "" { fail_type(node, "Unknown variable " + name + ".") }
     if pending(value) { fail_pending(node, name) }
