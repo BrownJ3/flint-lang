@@ -20,6 +20,7 @@ function outputBridge(context) {
   let localTypes = [];
   let makerSlots = new Map();
   let turnSlot = -1;
+  let sumSlots = new Map();
   // In memory, each literal is a finished string placed before the heap.
   const literalStart = heap?.literals ?? 0;
   const literalData = [];
@@ -207,6 +208,7 @@ function outputBridge(context) {
         localTypes = [];
         makerSlots = new Map();
         turnSlot = -1;
+        sumSlots = new Map();
         fieldNames = findFieldNames(fn.body);
         if (!heap) fieldNames = new Set();
         regions = [{ lowest: Infinity, allocates: false }];
@@ -274,6 +276,12 @@ function outputBridge(context) {
           localTypes.push(...entries[index].params.map(param => param.type), 'Int');
         }
         return makerSlots.get(index);
+      },
+      // A sum needs these only while its result is checked, so every sum in a function shares them. With
+      // slots of their own, a function with thousands of sums took gigabytes for the browser to load.
+      sum_slot(name, kind) {
+        if (!sumSlots.has(name)) sumSlots.set(name, paramCount + localTypes.push(kind) - 1);
+        return sumSlots.get(name);
       },
       frame_list: node => listIds.get(frameLists.get(nodes[node])) ?? -1,
       list_bind(scope, name, list) { scopes[scope].lists.set(name, list); return true; },

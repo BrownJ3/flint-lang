@@ -456,6 +456,16 @@ ${rows}
   assert.equal(program.run('build'), 11000 * 10999 / 2);
 });
 
+test('sums share their temporary slots, however many a function has', () => {
+  const size = (sums, line) => compiler.compileGame('fn f(a: Int, b: Int) -> Int {\n  var total = 0\n' + line.repeat(sums) + '  total\n}', { host: true, memory: true }).bytes.length;
+  // Higher slot numbers take more bytes, so each sum costs the same only while they use the same slots.
+  // The lengths written before the code can grow by a few bytes.
+  for (const line of ['  total = a + b\n', '  total = a + 1\n', '  total = -a\n', '  total = (a + 1) * b * a * b\n']) {
+    const late = size(320, line) - size(300, line), early = size(30, line) - size(10, line);
+    assert(late - early < 10, line + late + ' ' + early);
+  }
+});
+
 const parts = `type Point { x: Int
   y: Int }
 type Named { name: String

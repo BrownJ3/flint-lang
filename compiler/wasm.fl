@@ -80,6 +80,7 @@ extern fn slot_lookup(scope: Int, name: String) -> Slot
 extern fn slot_bind(scope: Int, name: String, index: Int, list: Int) -> Bool
 extern fn allocate_slot(kind: String) -> Int
 extern fn maker_slots(index: Int) -> Int
+extern fn sum_slot(name: String, kind: String) -> Int
 extern fn turn_slot() -> Int
 extern fn has_turns() -> Bool
 extern fn slot_types() -> Array[String]
@@ -578,8 +579,8 @@ fn emit_overflow(out: Int) -> Bool {
 // Add or take away a number written in the code, as most loops do. The result fits when it moved the
 // right way.
 fn emit_step(out: Int, op: String, amount: Int) -> Bool {
-  let before = allocate_slot("Int")
-  let after = allocate_slot("Int")
+  let before = sum_slot("before", "Int")
+  let after = sum_slot("result", "Int")
   put(out, before)
   get(out, before)
   int_const(out, amount)
@@ -618,8 +619,8 @@ fn emit_wide(out: Int, node: Int, scope: Int) -> Bool {
 
 // Turn the 64-bit number on the stack into an Int.
 fn emit_narrow(out: Int) -> Bool {
-  let whole = allocate_slot("!wide")
-  let result = allocate_slot("Int")
+  let whole = sum_slot("whole", "!wide")
+  let result = sum_slot("result", "Int")
   put(out, whole)
   get(out, whole)
   byte(out, 167)
