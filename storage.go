@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -19,6 +20,38 @@ import (
 type storage struct {
 	directory string
 	db        *sqliteRuntime
+	// table names the records an operation is about. An app with one type of record doesn't name it.
+	table string
+}
+
+const defaultTable = "records"
+
+// of returns the storage for records that an app named with as. Files for them have their own folder.
+func (s storage) of(table string) storage {
+	if table != "" {
+		s.table = table
+		s.directory = filepath.Join(s.directory, table)
+	}
+	return s
+}
+
+// keptRecords lists the tables and folders an app's imports need.
+func keptRecords(image json.RawMessage) (tables, folders []string, err error) {
+	var program struct{ Imports []wasmImport }
+	if err := json.Unmarshal(image, &program); err != nil {
+		return nil, nil, err
+	}
+	for _, binding := range program.Imports {
+		switch binding.operation() {
+		case "sqlite_save":
+			tables = append(tables, cmp.Or(binding.Table, defaultTable))
+		case "storage_write":
+			if binding.Table != "" {
+				folders = append(folders, binding.Table)
+			}
+		}
+	}
+	return tables, folders, nil
 }
 
 var recordKey = regexp.MustCompile(`^[a-zA-Z0-9-]{1,100}$`)
@@ -41,7 +74,7 @@ func (s storage) operate(ctx context.Context, operation string, args []json.RawM
 		if s.db == nil {
 			return nil, errors.New("SQLite is unavailable")
 		}
-		return s.db.call(ctx, operation, args)
+		return s.db.call(ctx, cmp.Or(s.table, defaultTable), operation, args)
 	case "storage_exists":
 		var key string
 		if len(args) != 1 || json.Unmarshal(args[0], &key) != nil || !recordKey.MatchString(key) {
@@ -223,16 +256,23 @@ func (budget *readBudget) add(size int) error {
 	if budget.charged+budget.pending > readCost*maxReadBytes {
 		return errReadSize
 	}
-	memory := &budget.pool.memory
-	if !budget.visitor.charge(budget.pending, memory.most()) {
-		return errServerMemory
+	if err := budget.charge(budget.pending); err != nil {
+		return err
 	}
-	if !memory.charge(budget.pending) {
-		budget.visitor.give(budget.pending)
-		return errServerMemory
-	}
-	budget.charged += budget.pending
 	budget.pending = 0
+	return nil
+}
+
+func (budget *readBudget) charge(size int64) error {
+	memory := &budget.pool.memory
+	if !budget.visitor.charge(size, memory.most()) {
+		return errServerMemory
+	}
+	if !memory.charge(size) {
+		budget.visitor.give(size)
+		return errServerMemory
+	}
+	budget.charged += size
 	return nil
 }
 

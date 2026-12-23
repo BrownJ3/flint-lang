@@ -32,6 +32,144 @@ const FlintHosted = (() => {
     return text;
   }
 
+  // The server has its own version of each of these in text.go, and both must give the same answers.
+  const characters = text => Array.from(text);
+  // Some letters change into two, such as ß into SS. Those stay as they are, so the length never changes.
+  const changeCase = (text, change) => characters(text).map(part => {
+    const changed = change(part);
+    return characters(changed).length === 1 ? changed : part;
+  }).join('');
+  // Float, Long, and Decimal take 8 bytes and the rest take 4.
+  const isWide = type => type === 'Float' || type === 'Long' || type === 'Decimal';
+  const mostDecimal = 500000000000;
+  // A Decimal as a whole number of ten thousandths. For large values the product can land halfway between
+  // two of them, and only the right one gives the value back.
+  const toUnits = value => {
+    const near = Math.round(value * 10000);
+    return [near, near - 1, near + 1].find(units => units / 10000 === value) ?? near;
+  };
+  const isDecimal = value => typeof value === 'number' && Math.abs(value) <= mostDecimal && toUnits(value) / 10000 === value;
+  const limitError = decimal => new RangeError(decimal ? 'A number went past the largest or smallest Decimal, 500 billion or -500 billion.'
+    : 'A number went past the largest or smallest Long, 9,007,199,254,740,991 or -9,007,199,254,740,991.');
+  // Half goes away from zero. The value is a whole number of ten thousandths.
+  const roundUnits = (units, digits) => {
+    const step = 10 ** (4 - Math.min(Math.max(digits, 0), 4));
+    return step === 1 ? units : Math.sign(units) * Math.floor(Math.abs(units) / step + 0.5) * step;
+  };
+  // Days are counted from March, so a leap day comes last in its year.
+  function readDate(text) {
+    const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})(T[0-9:.Z+-]*)?$/.exec(text);
+    if (!match) return null;
+    const [year, month, day] = match.slice(1, 4).map(Number);
+    return year > 0 && month > 0 && month <= 12 && day > 0 && day <= monthDays(year, month) ? { year, month, day } : null;
+  }
+  const monthDays = (year, month) => month === 2 ? 28 + (year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)) : 30 + ((month + (month > 7)) % 2);
+  function dayNumber({ year, month, day }) {
+    const y = month > 2 ? year : year - 1;
+    return 365 * y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400) + Math.floor((153 * ((month + 9) % 12) + 2) / 5) + day;
+  }
+  function dateText({ year, month, day }) {
+    return year > 0 && year < 10000 ? String(year).padStart(4, '0') + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0') : null;
+  }
+  function dateOf(number) {
+    let year = Math.floor(number / 365.2425) + 1;
+    while (dayNumber({ year, month: 1, day: 1 }) > number) year--;
+    let month = 12;
+    while (dayNumber({ year, month, day: 1 }) > number) month--;
+    return { year, month, day: number - dayNumber({ year, month, day: 1 }) + 1 };
+  }
+  const floatText = value => Object.is(value, -0) ? '0' : String(value);
+  const textWork = {
+    split: (text, separator) => separator ? text.split(separator) : characters(text),
+    join: (items, separator) => items.join(separator),
+    replace: (text, from, to) => from ? text.split(from).join(to) : text,
+    find(text, part) {
+      const at = text.indexOf(part);
+      return at < 0 ? null : characters(text.slice(0, at)).length;
+    },
+    contains: (text, part) => text.includes(part),
+    starts_with: (text, part) => text.startsWith(part),
+    ends_with: (text, part) => text.endsWith(part),
+    slice: (text, start, end) => characters(text).slice(Math.max(start, 0), Math.max(end, 0)).join(''),
+    upper: text => changeCase(text, part => part.toUpperCase()),
+    lower: text => changeCase(text, part => part.toLowerCase()),
+    float_text: floatText,
+    fixed_text(value, digits) {
+      if (!Number.isFinite(value) || Math.abs(value) >= 1e21) return floatText(value);
+      const text = value.toFixed(Math.min(Math.max(digits, 0), 20));
+      return /^-[0.]*$/.test(text) ? text.slice(1) : text;
+    },
+    parse_int(text) {
+      const clean = text.trim();
+      const value = Number(clean);
+      return /^[+-]?[0-9]+$/.test(clean) && value >= -2147483648 && value <= 2147483647 ? value + 0 : null;
+    },
+    parse_float(text) {
+      const clean = text.trim();
+      const value = Number(clean);
+      return /^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$/.test(clean) && Number.isFinite(value) ? value + 0 : null;
+    },
+    limit(decimal) { throw limitError(decimal); },
+    to_decimal_Float(value) {
+      const rounded = Number(textWork.fixed_text(value, 4));
+      if (!(Math.abs(rounded) <= mostDecimal)) throw limitError(true);
+      return rounded + 0;
+    },
+    round_to(value, digits) {
+      const units = roundUnits(toUnits(value), digits);
+      if (Math.abs(units) > mostDecimal * 10000) throw limitError(true);
+      return units / 10000 + 0;
+    },
+    fixed_text_Decimal(value, digits) {
+      const places = Math.min(Math.max(digits, 0), 20);
+      const units = roundUnits(toUnits(value), digits);
+      const text = String(Math.abs(units)).padStart(5, '0');
+      return (units < 0 ? '-' : '') + text.slice(0, -4) + (places ? '.' + text.slice(-4).padEnd(places, '0').slice(0, places) : '');
+    },
+    parse_long(text) {
+      const clean = text.trim();
+      return /^[+-]?[0-9]+$/.test(clean) && Number.isSafeInteger(Number(clean)) ? Number(clean) + 0 : null;
+    },
+    parse_decimal(text) {
+      const match = /^([+-]?)([0-9]*)(?:\.([0-9]*))?$/.exec(text.trim());
+      if (!match || !(match[2] || match[3])) return null;
+      const places = (match[3] ?? '').replace(/0+$/, '');
+      const units = Number(match[2] + places.padEnd(4, '0'));
+      if (places.length > 4 || units > mostDecimal * 10000) return null;
+      return (match[1] === '-' ? -units : units) / 10000 + 0;
+    },
+    utc_today: () => new Date().toISOString().slice(0, 10),
+    valid_date: text => readDate(text) !== null,
+    add_days(text, days) {
+      const date = readDate(text);
+      return date && dayNumber(date) + days > 0 ? dateText(dateOf(dayNumber(date) + days)) : null;
+    },
+    add_months(text, months) {
+      const date = readDate(text);
+      if (!date) return null;
+      const total = date.year * 12 + date.month - 1 + months;
+      const [year, month] = [Math.floor(total / 12), total - Math.floor(total / 12) * 12 + 1];
+      return dateText({ year, month, day: Math.min(date.day, monthDays(year, month)) });
+    },
+    days_between(from, to) {
+      const [first, last] = [readDate(from), readDate(to)];
+      return first && last ? dayNumber(last) - dayNumber(first) : null;
+    },
+    weekday(text) {
+      const date = readDate(text);
+      // 1 is Monday and 7 is Sunday. Day 3 of this count was a Friday.
+      return date ? (dayNumber(date) + 1) % 7 + 1 : null;
+    },
+    // JavaScript puts some rare characters in a different order than their numbers, so compare the numbers.
+    compare(left, right) {
+      const a = characters(left), b = characters(right);
+      for (let i = 0; i < a.length && i < b.length; i++) {
+        if (a[i] !== b[i]) return a[i].codePointAt(0) < b[i].codePointAt(0) ? -1 : 1;
+      }
+      return Math.sign(a.length - b.length);
+    }
+  };
+
   function load(source, compiler, bindings = {}, { target = 'server', transport, memory = false } = {}) {
     return instantiate(compiler.compileGame(source, { host: true, target, memory }), bindings, transport);
   }
@@ -76,7 +214,7 @@ const FlintHosted = (() => {
           const stored = place(present, value);
           if (!boxed(present)) return stored;
           const address = instance.exports['flint:allocate'](8);
-          if (present === 'Float') memory().setFloat64(address, stored, true);
+          if (isWide(present)) memory().setFloat64(address, stored, true);
           else memory().setInt32(address, stored, true);
           return address;
         }
@@ -103,7 +241,7 @@ const FlintHosted = (() => {
         fill(type, address, stored, value.case);
         return address;
       }
-      const itemSize = element => program.layouts.get(element)?.row || (element === 'Float' ? 8 : 4);
+      const itemSize = element => program.layouts.get(element)?.row || (isWide(element) ? 8 : 4);
       const fieldsOf = (layout, name) => layout.choice ? layout.fields.filter(field => field.name === name) : layout.fields;
       function placeFields(type, value) {
         const layout = program.layouts.get(type);
@@ -115,11 +253,11 @@ const FlintHosted = (() => {
         const data = memory();
         if (layout.choice) data.setInt32(address, layout.fields.indexOf(fields[0]), true);
         fields.forEach((field, index) => {
-          if (field.type === 'Float') data.setFloat64(address + field.offset, stored[index], true);
+          if (isWide(field.type)) data.setFloat64(address + field.offset, stored[index], true);
           else data.setInt32(address + field.offset, stored[index], true);
         });
       }
-      const readAt = (type, address) => reveal(type, decode(type, type === 'Float'
+      const readAt = (type, address) => reveal(type, decode(type, isWide(type)
         ? memory().getFloat64(address, true) : memory().getInt32(address, true)));
       function readValue(layout, address) {
         const read = field => readAt(field.type, address + field.offset);
@@ -129,7 +267,7 @@ const FlintHosted = (() => {
       }
       // Inside a call a missing optional is 0. Numbers, Bools, and lists can also be 0, so an optional one
       // is held in a box.
-      const boxed = type => ['Int', 'Float', 'Bool'].includes(type) || type.startsWith('Array[');
+      const boxed = type => type === 'Int' || type === 'Bool' || isWide(type) || type.startsWith('Array[');
       // A string in memory is its length in bytes, the address of its text, and a buffer it can grow in, or 0.
       function writeText(value) {
         const text = encodeText(value);
@@ -149,7 +287,8 @@ const FlintHosted = (() => {
         return handle;
       }
       function decode(type, value) {
-        if (type === 'Int' || type === 'Float') return value;
+        if (type === 'Int' || type === 'Float' || type === 'Long') return value;
+        if (type === 'Decimal') return value / 10000;
         if (type === 'Bool') return value !== 0;
         if (type.endsWith('?')) {
           if (value === 0) return null;
@@ -164,7 +303,9 @@ const FlintHosted = (() => {
       }
       // Values already inside a call are checked and never change, so they are stored without another check.
       function store(type, value) {
-        if (type === 'Int' || type === 'Float') return value;
+        if (type === 'Int' || type === 'Float' || type === 'Long') return value;
+        // Inside a call a Decimal is a count of ten thousandths.
+        if (type === 'Decimal') return toUnits(value);
         if (type === 'Bool') return Number(value);
         if (type.endsWith('?')) {
           if (value === null) return 0;
@@ -212,6 +353,8 @@ const FlintHosted = (() => {
         if (type.endsWith('?')) return value === null ? null : check(type.slice(0, -1), value, path);
         if (type === 'Int' && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return value;
         if (type === 'Float' && typeof value === 'number' && Number.isFinite(value)) return value;
+        if (type === 'Long' && Number.isSafeInteger(value)) return value + 0;
+        if (type === 'Decimal' && isDecimal(value)) return value + 0;
         if (type === 'Bool' && typeof value === 'boolean') return value;
         if (type === 'String' && typeof value === 'string') return value;
         const element = program.arrays.get(type);
@@ -271,6 +414,11 @@ const FlintHosted = (() => {
           if (entry.kind === 'check') return 0x7fffffff;
           if (entry.kind === 'literal') return put('String', literals[values[0]]);
           const args = entry.params.map((param, index) => decode(param.type, values[index]));
+          if (entry.module === 'flint' && Object.hasOwn(textWork, entry.kind)) {
+            const plain = args.map((value, index) => program.arrays.has(entry.params[index].type) ? reveal(entry.params[index].type, value) : value);
+            const result = textWork[entry.kind](...plain);
+            return place(entry.result, Array.isArray(result) ? { items: result, length: result.length } : result);
+          }
           switch (entry.kind) {
             case 'int_text': return put('String', String(args[0]));
             case 'concat': return put('String', args[0] + args[1]);
@@ -329,7 +477,7 @@ const FlintHosted = (() => {
       sqlite: program.sqlite
     };
   }
-  return { load, instantiate, TypeErrorAtBoundary };
+  return { load, instantiate, isDecimal, TypeErrorAtBoundary };
 })();
 
 if (typeof module !== 'undefined') module.exports = FlintHosted;

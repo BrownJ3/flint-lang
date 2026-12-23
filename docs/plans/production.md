@@ -31,7 +31,9 @@ Built on 2026-12-22. [The runtime reference](../runtime.md#run-an-app-on-a-serve
 
 ## Stage 2: Pleasant to write
 
-A newcomer hit these within the first hour.
+**Done on the `feature/language-basics` branch.** A newcomer hit these within the first hour. The [language notes](../language.md) and [runtime notes](../runtime.md) describe what was added.
+
+**When updating an older app:** `not`, `break`, and `continue` are now reserved, and `Long` and `Decimal` are now Flint's own types, so rename anything that used those names. `#{` in text now starts a value, so write `\#{` for the plain characters. A function that returns a value can no longer end with `let` or `var`, and a handler named in a string has to exist.
 
 | Work | Size |
 | --- | --- |

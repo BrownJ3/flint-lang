@@ -1,0 +1,57 @@
+type Line {
+  name: String
+  price: Decimal
+  count: Int
+}
+
+type Order {
+  lines: Array[Line]
+  paid: Decimal?
+  views: Long
+  sizes: Array[Long]
+}
+
+choice Amount {
+  exact: Decimal
+  whole: Long
+}
+
+server fn total(order: Order) -> Decimal {
+  var sum: Decimal = 0
+  for line in order.lines { sum += line.price * to_decimal(line.count) }
+  sum - value_or(order.paid, 0)
+}
+
+server fn keep(order: Order) -> Order {
+  var sizes: Array[Long] = [1, -2, 9007199254740991]
+  for size in order.sizes { sizes = array_append(sizes, size + 1) }
+  order with { views: order.views * 2, sizes: sizes, paid: some(-0.0001) }
+}
+
+server fn choose(big: Bool) -> Amount { if big { whole(3000000000) } else { exact(-2.5) } }
+
+server fn long_math(a: Long, b: Long) -> Array[Long] { [a + b, a - b, a / b, a % b, -a] }
+server fn long_times(a: Long, b: Long) -> Long { a * b }
+server fn long_plus(a: Long, b: Long) -> Long { a + b }
+server fn times(a: Decimal, b: Decimal) -> Decimal { a * b }
+server fn over(a: Decimal, b: Decimal) -> Decimal { a / b }
+server fn plus(a: Decimal, b: Decimal) -> Decimal { a + b }
+server fn compare_all(a: Decimal, b: Decimal) -> Array[Bool] { [a < b, a == b, a >= b, a != b, 2 * a > b, -1.5 < a] }
+server fn show(a: Decimal, b: Long) -> String { "#{a} #{b} #{-a} #{-b} #{a * 2 + 0.5}" }
+server fn round_all(a: Decimal) -> Array[Int] { [round(a), floor(a), ceiling(a)] }
+server fn cents(a: Decimal, digits: Int) -> Decimal { round_to(a, digits) }
+server fn fixed(a: Decimal, digits: Int) -> String { fixed_text(a, digits) }
+server fn floats(a: Decimal, b: Long, c: Int) -> Array[Float] { [to_float(a), to_float(b), to_float(c)] }
+server fn from_float(a: Float) -> Decimal { to_decimal(a) }
+server fn from_long(a: Long) -> Decimal { to_decimal(a) }
+server fn narrow(a: Long) -> Int { to_int(a) }
+server fn widen(a: Int) -> Long { to_long(a) * 1000000 }
+server fn read_long(text: String) -> Long? { parse_long(text) }
+server fn read_decimal(text: String) -> Decimal? { parse_decimal(text) }
+
+server fn valid(text: String) -> Bool { valid_date(text) }
+server fn later(text: String, days: Int) -> String? { add_days(text, days) }
+server fn months(text: String, count: Int) -> String? { add_months(text, count) }
+server fn between(from: String, to: String) -> Int? { days_between(from, to) }
+server fn day(text: String) -> Int? { weekday(text) }
+server fn today_works() -> Bool { valid_date(utc_today()) and value_or(days_between(utc_today(), utc_today()), 1) == 0 }

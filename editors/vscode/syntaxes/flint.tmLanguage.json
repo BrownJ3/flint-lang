@@ -10,16 +10,16 @@
       "match": "\\b(for)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]+(in)\\b",
       "captures": { "1": { "name": "keyword.control.flint" }, "3": { "name": "keyword.control.flint" } }
     },
-    { "name": "keyword.control.flint", "match": "\\b(?:import|if|else|while|for|return|match|each_frame|do|end)\\b" },
+    { "name": "keyword.control.flint", "match": "\\b(?:import|if|else|while|for|return|break|continue|match|together|each_frame|do|end)\\b" },
     { "name": "storage.modifier.flint", "match": "\\b(?:server|extern|game|let|var)\\b" },
-    { "name": "keyword.operator.logical.flint", "match": "\\b(?:and|or)\\b" },
+    { "name": "keyword.operator.logical.flint", "match": "\\b(?:and|or|not)\\b" },
     { "name": "constant.language.boolean.flint", "match": "\\b(?:true|false)\\b" },
     { "name": "constant.language.none.flint", "match": "\\bnone\\b(?!\\s*\\()" },
     { "name": "constant.numeric.flint", "match": "(?<![A-Za-z0-9_])[0-9]+(?:\\.[0-9]+)?" },
     { "name": "support.type.flint", "match": "\\b(?:Int|Float|Bool|String|Array|List)\\b" },
     { "name": "entity.name.type.flint", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" },
     { "name": "entity.name.function.call.flint", "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*\\()" },
-    { "name": "keyword.operator.flint", "match": "->|==|!=|<=|>=|[+*/=<>?-]" },
+    { "name": "keyword.operator.flint", "match": "->|==|!=|<=|>=|[-+*/%]=|[+*/%=<>?-]" },
     { "name": "punctuation.separator.flint", "match": "[:,.|]" }
   ],
   "repository": {
@@ -36,9 +36,22 @@
       "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.flint" } },
       "endCaptures": { "0": { "name": "punctuation.definition.string.end.flint" } },
       "patterns": [
-        { "name": "constant.character.escape.flint", "match": "\\\\(?:[\"\\\\/bfnrt]|u[0-9A-Fa-f]{4})" },
+        {
+          "name": "meta.embedded.line.flint",
+          "begin": "#\\{",
+          "end": "\\}|$",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.flint" } },
+          "endCaptures": { "0": { "name": "punctuation.section.embedded.end.flint" } },
+          "patterns": [{ "include": "#braces" }, { "include": "$self" }]
+        },
+        { "name": "constant.character.escape.flint", "match": "\\\\(?:[\"\\\\/bfnrt#]|u[0-9A-Fa-f]{4})" },
         { "name": "invalid.illegal.escape.flint", "match": "\\\\." }
       ]
+    },
+    "braces": {
+      "begin": "\\{",
+      "end": "\\}|$",
+      "patterns": [{ "include": "#braces" }, { "include": "$self" }]
     },
     "declarations": {
       "patterns": [

@@ -249,7 +249,7 @@ server fn keep(owner: Int) -> Bool { storage_write(int_text(owner), Note(owner))
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	workers.cpu <- struct{}{}
-	_, err := workers.storageIO(ctx, "storage_exists", raw(`"5000"`))
+	_, err := workers.storageIO(ctx, "", "storage_exists", raw(`"5000"`))
 	<-workers.cpu
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("waiting too long returned %v", err)

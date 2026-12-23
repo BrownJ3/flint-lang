@@ -10,6 +10,20 @@ extern fn leaf_node(kind: String, cursor: Int) -> Int
 extern fn propagate_node(cursor: Int, operand: Int) -> Int
 extern fn negate_node(cursor: Int, operand: Int) -> Int
 extern fn binary_node(cursor: Int, left: Int, right: Int) -> Int
+extern fn token_value(cursor: Int) -> String
+extern fn require_kind(cursor: Int, kind: String, description: String) -> Int
+extern fn syntax_error(cursor: Int, message: String) -> Int
+extern fn sequence() -> Int
+extern fn append_node(list: Int, node: Int) -> Bool
+extern fn syntax(kind: String, cursor: Int, a: Int, b: Int, c: Int) -> Int
+extern fn syntax_hint(cursor: Int, message: String, hint: String) -> Int
+extern fn change_node(field: Int, value: Int) -> Int
+
+fn skip_lines(cursor: Int) -> Int {
+  var next = cursor
+  while token_kind(next) == "newline" { next = next + 1 }
+  next
+}
 
 fn precedence(kind: String) -> Int {
   if kind == "or" { 1 }
@@ -17,7 +31,7 @@ fn precedence(kind: String) -> Int {
   else if kind == "==" or kind == "!=" { 3 }
   else if kind == "<" or kind == ">" or kind == "<=" or kind == ">=" { 4 }
   else if kind == "+" or kind == "-" { 5 }
-  else if kind == "*" or kind == "/" { 6 }
+  else if kind == "*" or kind == "/" or kind == "%" { 6 }
   else { 0 }
 }
 
@@ -26,6 +40,12 @@ fn prefix(cursor: Int) -> ParsedExpression {
   if kind == "-" {
     let operand = parse_expression(cursor + 1, 7)
     ParsedExpression(negate_node(cursor, operand.node), operand.next)
+  } else if kind == "not" {
+    // not a == b means not (a == b), and it stops before and and or.
+    let operand = parse_expression(cursor + 1, 3)
+    ParsedExpression(syntax("not", cursor, operand.node, -1, -1), operand.next)
+  } else if kind == "text_open" {
+    parse_template(cursor)
   } else if kind == "(" {
     let inner = parse_expression(cursor + 1, 1)
     ParsedExpression(inner.node, expect_token(inner.next, ")"))
@@ -38,13 +58,68 @@ fn prefix(cursor: Int) -> ParsedExpression {
   }
 }
 
+// Text with values in it, such as "Hello #{name}". The parts are a piece of text, a value, a piece of
+// text, and so on.
+fn parse_template(cursor: Int) -> ParsedExpression {
+  let parts = sequence()
+  append_node(parts, leaf_node("string", cursor))
+  var next = cursor + 1
+  var open = true
+  while open {
+    let value = parse_expression(next, 1)
+    let kind = token_kind(value.next)
+    if kind != "text_next" and kind != "text_close" { syntax_error(value.next, "Expected } after the value in this text.") }
+    append_node(parts, value.node)
+    append_node(parts, leaf_node("string", value.next))
+    next = value.next + 1
+    open = kind == "text_next"
+  }
+  ParsedExpression(syntax("template", cursor, parts, -1, -1), next)
+}
+
+// A copy of a record with some fields changed: person with { name: "Ada", age: 36 }
+fn parse_with(cursor: Int, value: Int) -> ParsedExpression {
+  let changes = sequence()
+  var next = skip_lines(cursor + 2)
+  while token_kind(next) != "}" {
+    let after = expect_token(require_kind(next, "name", "a field name"), ":")
+    let item = parse_expression(skip_lines(after), 1)
+    append_node(changes, change_node(next, item.node))
+    next = skip_lines(item.next)
+    if token_kind(next) == "," { next = skip_lines(next + 1) }
+    else if token_kind(next) != "}" { syntax_error(next, "Expected , or } after this field.") }
+  }
+  ParsedExpression(syntax("with", cursor, value, changes, -1), next + 1)
+}
+
+fn no_method(member: Int, value: String) -> Bool {
+  if token_kind(member + 1) == "(" {
+    let name = token_value(member)
+    syntax_hint(member, "Flint functions aren't called with a dot.", "Write " + name + "(" + value + ") and put any other values after it.")
+  }
+  true
+}
+
+fn starts_change(cursor: Int) -> Bool { token_kind(cursor) == "name" and token_value(cursor) == "with" and token_kind(cursor + 1) == "{" }
+
 fn parse_expression(cursor: Int, minimum: Int) -> ParsedExpression {
   let start = prefix(cursor)
   var left = start.node
   var next = start.next
-  while token_kind(next) == "?" {
-    left = propagate_node(next, left)
-    next = next + 1
+  while token_kind(next) == "?" or token_kind(next) == "." or starts_change(next) {
+    if token_kind(next) == "?" {
+      left = propagate_node(next, left)
+      next = next + 1
+    } else if token_kind(next) == "." {
+      let member = next + 1
+      next = require_kind(member, "name", "a field name")
+      no_method(member, "value")
+      left = syntax("access", member, left, -1, -1)
+    } else {
+      let changed = parse_with(next, left)
+      left = changed.node
+      next = changed.next
+    }
   }
   var binding = precedence(token_kind(next))
   while binding >= minimum {

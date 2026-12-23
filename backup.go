@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,21 +63,39 @@ func backup(directory, target string) (records string, err error) {
 			found = true
 		}
 	}
-	copied := 0
-	for _, file := range files {
-		key, suffix := strings.CutSuffix(file.Name(), ".json")
-		if !suffix || !file.Type().IsRegular() || !recordKey.MatchString(key) {
+	copied, err := copyRecords(directory, partial, files)
+	if err != nil {
+		return "", err
+	}
+	// Records that an app names with as are in folders of their own.
+	for _, folder := range files {
+		if !folderName.MatchString(folder.Name()) {
 			continue
 		}
-		// Each record is replaced in one step, so a copy is always one whole version of it.
-		err := copyFile(filepath.Join(directory, file.Name()), filepath.Join(partial, file.Name()))
-		if errors.Is(err, os.ErrNotExist) {
+		// The folder may be a link to one on another disk.
+		if info, err := os.Stat(filepath.Join(directory, folder.Name())); err != nil {
+			return "", fmt.Errorf("%s can't be opened, so its records would be missing. If it's a link, connect the disk it points to, or remove it if nothing uses it: %w", folder.Name(), err)
+		} else if !info.IsDir() {
 			continue
 		}
+		from, to := filepath.Join(directory, folder.Name()), filepath.Join(partial, folder.Name())
+		inside, err := os.ReadDir(from)
 		if err != nil {
 			return "", err
 		}
-		copied++
+		if err := os.Mkdir(to, 0755); err != nil {
+			return "", err
+		}
+		count, err := copyRecords(from, to, inside)
+		if err != nil {
+			return "", err
+		}
+		if copied += count; count == 0 {
+			// The app makes an empty folder again when it starts.
+			if err := os.Remove(to); err != nil {
+				return "", err
+			}
+		}
 	}
 	if !found && copied == 0 {
 		return "", errors.New("there are no saved records in it")
@@ -91,6 +111,37 @@ func backup(directory, target string) (records string, err error) {
 		parts = append(parts, plural(copied, "record file"))
 	}
 	return strings.Join(parts, " and "), nil
+}
+
+var folderName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,49}$`)
+
+// copyRecords copies the record files in one folder and says how many there were.
+func copyRecords(from, to string, files []os.DirEntry) (copied int, err error) {
+	for _, file := range files {
+		key, suffix := strings.CutSuffix(file.Name(), ".json")
+		if !suffix || !file.Type().IsRegular() || !recordKey.MatchString(key) {
+			continue
+		}
+		// Each record is replaced in one step, so a copy is always one whole version of it.
+		err := copyFile(filepath.Join(from, file.Name()), filepath.Join(to, file.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		copied++
+	}
+	return copied, nil
+}
+
+func countRecords(files []os.DirEntry) (count int) {
+	for _, file := range files {
+		if key, suffix := strings.CutSuffix(file.Name(), ".json"); suffix && file.Type().IsRegular() && recordKey.MatchString(key) {
+			count++
+		}
+	}
+	return count
 }
 
 func plural(count int, thing string) string {
@@ -130,12 +181,22 @@ func backupSQLite(source, target string) (records int, err error) {
 	if len(health) != 1 || string(health[0]) != "ok" {
 		return 0, fmt.Errorf("the copy of %s is damaged: %s", source, health)
 	}
-	count, err := made.run("SELECT count(*) FROM records", false)
+	tables, err := made.run("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~' AND name <> 'flint_migrations'", false)
 	if err != nil {
 		return 0, err
 	}
-	_, err = fmt.Sscan(string(count[0]), &records)
-	return records, err
+	for _, table := range tables {
+		rows, err := made.run("SELECT count(*) FROM "+quoteName(string(table)), false)
+		if err != nil {
+			return 0, err
+		}
+		count, err := strconv.Atoi(string(rows[0]))
+		if err != nil {
+			return 0, err
+		}
+		records += count
+	}
+	return records, nil
 }
 
 func copyFile(source, target string) error {

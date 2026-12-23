@@ -10,7 +10,7 @@ function generateProgram(seed) {
   };
   const pick = items => items[random(items.length)];
   const records = {
-    Mixed: [['flag', 'Bool'], ['ratio', 'Float'], ['count', 'Int'], ['name', 'String']],
+    Mixed: [['flag', 'Bool'], ['ratio', 'Float'], ['count', 'Int'], ['name', 'String'], ['views', 'Long'], ['price', 'Decimal']],
     Pair: [['first', 'Int'], ['second', 'Float']],
     Dot: [['on', 'Bool'], ['label', 'String'], ['pairs', 'Array[Pair]']],
     Nest: [['pair', 'Pair'], ['size', 'Float'], ['outcome', 'Outcome'], ['mixed', 'Mixed']],
@@ -19,12 +19,12 @@ function generateProgram(seed) {
     Maybe: [['number', 'Int?'], ['ratio', 'Float?'], ['flag', 'Bool?'], ['words', 'String?'], ['pair', 'Pair?'], ['tree', 'Tree?'], ['ratios', 'Array[Float]?']]
   };
   const choices = {
-    Outcome: [['number', 'Int'], ['decimal', 'Float'], ['pair', 'Pair'], ['words', 'String'], ['yes', 'Bool'], ['maybe', 'Float?']],
+    Outcome: [['number', 'Int'], ['decimal', 'Float'], ['pair', 'Pair'], ['words', 'String'], ['yes', 'Bool'], ['maybe', 'Float?'], ['cost', 'Decimal?'], ['far', 'Long']],
     Tree: [['leaf', 'Float'], ['branch', 'Twig']],
     Checked: [['good', 'Pair'], ['problem', 'Mixed']]
   };
-  const scalars = ['Int', 'Float', 'Bool', 'String'];
-  const lists = ['Pair', 'Dot', 'Twig', 'Mixed', 'Dot?', 'Outcome', 'Tree', 'Float', 'Int', 'Bool', 'String', 'Array[Float]', 'Int?', 'Float?', 'Pair?'].map(type => 'Array[' + type + ']');
+  const scalars = ['Int', 'Float', 'Bool', 'String', 'Long', 'Decimal'];
+  const lists = ['Pair', 'Dot', 'Twig', 'Mixed', 'Dot?', 'Outcome', 'Tree', 'Float', 'Int', 'Bool', 'String', 'Array[Float]', 'Int?', 'Float?', 'Pair?', 'Long', 'Decimal', 'Decimal?'].map(type => 'Array[' + type + ']');
   const optionals = [...scalars, 'Pair', 'Tree', 'Outcome', 'Array[Float]', 'Array[Pair]'].map(type => type + '?');
   const all = [...scalars, ...optionals, ...Object.keys(records), ...Object.keys(choices), ...lists];
   // A tree usually ends at a leaf, so recursive values stay small.
@@ -42,6 +42,9 @@ function generateProgram(seed) {
     if (type === 'Int') return String(random(2000) - 1000);
     if (type === 'Float') return (random(2) ? '-' : '') + random(100) + '.' + pick(['0', '5', '125']);
     if (type === 'Bool') return pick(['true', 'false']);
+    // The type of a bare number depends on where it is, so these say theirs.
+    if (type === 'Long') return 'to_long(' + (random(2000000000) - 1000000000) + ')';
+    if (type === 'Decimal') return 'to_decimal(' + (random(2000) - 1000) + pick(['', '.5', '.0001', '.125']) + ')';
     if (type === 'String') return pick(['""', '"a"', '"Adá"', '"🙂 ok"', '"' + 'long é '.repeat(20) + '"']);
     if (type.endsWith('?')) return random(3) ? 'some(' + leaf(type.slice(0, -1), scope) + ')' : 'none';
     if (type.startsWith('Array[')) return '[]';
@@ -52,10 +55,28 @@ function generateProgram(seed) {
   function value(type, scope, depth) {
     if (depth <= 0) return leaf(type, scope);
     const next = kind => value(kind, scope, depth - 1);
+    // A value inside text has to end on the line it starts on.
+    const oneLine = kind => {
+      const made = next(kind);
+      return made.includes('\n') ? leaf(kind, scope) : made;
+    };
     const callable = functions.filter(fn => fn.result === type);
     if (callable.length && random(4) === 0) {
       const fn = pick(callable);
       return fn.name + '(' + fn.params.map(next).join(', ') + ')';
+    }
+    // Change some fields of a record, or read a field of any value.
+    if (records[type] && random(4) === 0) {
+      const changed = records[type].filter(() => random(2));
+      if (!changed.length) changed.push(pick(records[type]));
+      return '(' + next(type) + ') with { ' + changed.map(([name, kind]) => name + ': ' + next(kind)).join(', ') + ' }';
+    }
+    if (random(8) === 0) {
+      const holders = Object.entries(records).flatMap(([name, fields]) => fields.filter(([, kind]) => kind === type).map(([field]) => [name, field]));
+      if (holders.length) {
+        const [holder, field] = pick(holders);
+        return '(' + next(holder) + ').' + field;
+      }
     }
     // A block may use a name that the statement around it is still defining, for a different type.
     const free = shared.filter(name => !scope.some(local => local.name === name));
@@ -100,12 +121,16 @@ function generateProgram(seed) {
       const counted = scope.filter(local => local.type.startsWith('Array[') && !local.type.endsWith('?'));
       if (counted.length) return 'array_count(' + pick(counted).name + ')';
     }
+    if (type === 'Int' && random(6) === 0) return '(' + next('Int') + ' % ' + (1 + random(9)) + ')';
+    if (type === 'Bool' && random(6) === 0) return '(not ' + next('Bool') + ')';
+    if (type === 'String' && random(3) === 0) return '"a#{' + oneLine('String') + '} \\#{b} #{' + oneLine(pick(['Int', 'Float', 'String', 'Long', 'Decimal'])) + '}"';
     if (type === 'Int') return '(' + next('Int') + ' ' + pick(['+', '-', '*']) + ' ' + next('Int') + ')';
+    if (type === 'Long' || type === 'Decimal') return '(' + next(type) + ' ' + pick(['+ ' + next(type), '- ' + next(type), '* 3', '/ 7']) + ')';
     if (type === 'Float') return '(' + next('Float') + ' ' + pick(['+', '-']) + ' ' + next('Float') + ')';
     if (type === 'String') return '(' + next('String') + ' + ' + pick([next('String'), 'int_text(' + next('Int') + ')']) + ')';
     if (type === 'Bool') {
       const kind = pick(scalars);
-      const operator = kind === 'Int' || kind === 'Float' ? pick(['==', '<', '>=', '!=']) : pick(['==', '!=']);
+      const operator = kind !== 'Bool' && kind !== 'String' ? pick(['==', '<', '>=', '!=']) : pick(kind === 'String' ? ['==', '!=', '<', '>='] : ['==', '!=']);
       return '((' + next(kind) + ') ' + operator + ' (' + next(kind) + '))';
     }
     if (type.startsWith('Array[')) {
@@ -136,7 +161,7 @@ function generateProgram(seed) {
     const inside = [...scope, { name: total, type: kind }, { name: item, type: list.slice(6, -1) }];
     const rows = 'v' + names++;
     lines.push('let ' + rows + ': ' + list + ' = ' + value(list, scope, 2), 'for ' + item + ' in ' + rows + ' {',
-      total + ' = ' + value(kind, inside, 1),
+      'if ' + value('Bool', inside, 1) + ' { ' + pick(['break', 'continue']) + ' }', total + ' = ' + value(kind, inside, 1),
       'if ' + value('Bool', inside, 1) + ' { return ' + value(result, inside, 1) + ' }', '}');
     scope.push({ name: total, type: kind });
     // Only the fields of this record are read, so the compiler never needs to make it.
@@ -153,7 +178,8 @@ function generateProgram(seed) {
     const within = [...around, temporary];
     lines.push('while ' + turn + ' < ' + (1 + random(4)) + ' and ' + value('Bool', around, 1) + ' {', turn + ' = ' + turn + ' + 1',
       'var ' + made + ': ' + temporary.type + ' = ' + value(temporary.type, around, 2),
-      'for ' + inner + ' in [1, 2] { ' + made + ' = ' + value(temporary.type, [...within, { name: inner, type: 'Int' }], 1) + ' }',
+      'for ' + inner + ' in [1, 2] { ' + made + ' = ' + value(temporary.type, [...within, { name: inner, type: 'Int' }], 1) + (random(2) ? '\nif ' + value('Bool', within, 1) + ' { continue }\nif ' + value('Bool', within, 1) + ' { break }' : '') + ' }',
+      'let ' + made + 'x = ' + 'if ' + value('Bool', within, 1) + ' { ' + pick(['break', 'continue']) + ' } else { ' + value('Int', within, 1) + ' }',
       'if ' + value('Bool', within, 1) + ' { ' + parts.name + ' = ' + remake(within) + ' }',
       'if ' + value('Bool', within, 1) + ' { ' + kept.name + ' = ' + value(kept.type, within, 2) + ' }',
       'if ' + value('Bool', within, 1) + ' and ' + value('Bool', within, 1) + ' { return ' + value(result, within, 1) + ' }', '}');
@@ -171,6 +197,9 @@ function generateProgram(seed) {
     if (type === 'Int') return pick([0, 1, -1, 2147483647, -2147483648, random(5000)]);
     if (type === 'Float') return pick([0.5, -2.25, 1e100, random(1000) / 8]);
     if (type === 'Bool') return random(2) === 1;
+    // These always stop at their limits, so programs start far from them.
+    if (type === 'Long') return pick([0, -1, 5000000000, -2147483649, random(5000)]);
+    if (type === 'Decimal') return pick([0, -0.0001, 19.99, random(100000) / 100]);
     if (type === 'String') return pick(['', 'a', 'Zoë 🙂', 'line\nbreak']);
     if (type.endsWith('?')) return random(3) ? input(type.slice(0, -1)) : null;
     if (type.startsWith('Array[')) return Array.from({ length: random(4) }, () => input(type.slice(6, -1)));

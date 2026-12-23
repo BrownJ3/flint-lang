@@ -617,7 +617,7 @@ func TestBackupOfRunningApp(t *testing.T) {
 	defer db.close()
 	ctx := t.Context()
 	for i := range 50 {
-		if saved, err := db.call(ctx, "sqlite_save", raw(fmt.Sprintf(`"n%d"`, i), `{"text":"é🙂"}`)); saved != true {
+		if saved, err := db.call(ctx, "records", "sqlite_save", raw(fmt.Sprintf(`"n%d"`, i), `{"text":"é🙂"}`)); saved != true {
 			t.Fatal(err)
 		}
 	}
@@ -632,7 +632,7 @@ func TestBackupOfRunningApp(t *testing.T) {
 			case <-done:
 				return
 			default:
-				db.call(ctx, "sqlite_save", raw(fmt.Sprintf(`"later%d"`, i), `{"text":"later"}`))
+				db.call(ctx, "records", "sqlite_save", raw(fmt.Sprintf(`"later%d"`, i), `{"text":"later"}`))
 			}
 		}
 	})
@@ -660,7 +660,7 @@ func TestBackupOfRunningApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.close()
-	rows, err := restored.call(ctx, "sqlite_query", raw(`"SELECT record FROM records WHERE id LIKE 'n%'"`))
+	rows, err := restored.call(ctx, "records", "sqlite_query", raw(`"SELECT record FROM records WHERE id LIKE 'n%'"`))
 	if found, _ := rows.([]json.RawMessage); err != nil || len(found) != 50 || string(found[0]) != `{"text":"é🙂"}` {
 		t.Errorf("the restored copy has %d of 50 records: %v", len(found), err)
 	}

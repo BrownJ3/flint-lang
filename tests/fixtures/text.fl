@@ -1,0 +1,107 @@
+type Address {
+  city: String
+  lines: Array[String]
+}
+
+type Person {
+  name: String
+  age: Int
+  height: Float
+  home: Address
+  nick: String?
+}
+
+server fn grace() -> Person { Person("Grace", 36, 1.5, Address("Paris", ["a", "b"]), none) }
+
+server fn deep(person: Person) -> String {
+  person.home.city + "/" + grace().home.city + "/" + array_at(grace().home.lines, 1)
+}
+
+server fn birthday(person: Person) -> Person {
+  person with {
+    age: person.age + 1,
+    name: "Dr #{person.name}",
+  } with { nick: some("x"), home: person.home with { city: "Rome" } }
+}
+
+server fn greet(person: Person) -> String {
+  "Hi \#{x} #{person.name}, #{person.age + 1} and #{person.height}: #{if person.age > 3 { "old #{person.age}" } else { "young" }}!"
+}
+
+server fn bare(count: Int) -> String { "#{count}" }
+
+server fn change(a: Int, b: Int) -> Int {
+  var total = a % b
+  total += 10
+  total *= 2
+  total -= 1
+  total /= 2
+  total
+}
+
+server fn rest(a: Int, b: Int) -> Int { a % b }
+
+server fn grow(text: String) -> String {
+  var whole = text
+  whole += "!"
+  whole
+}
+
+server fn logic(a: Bool, b: Int) -> Bool { not a and not b == 3 or b > 100 }
+
+server fn odd_sum(limit: Int) -> Int {
+  var i = 0
+  var sum = 0
+  while true {
+    i += 1
+    if i > limit { break }
+    if i % 2 == 0 { continue }
+    sum += i
+  }
+  sum
+}
+
+server fn pairs(items: Array[Int]) -> String {
+  var out = ""
+  for a in items {
+    for b in items {
+      if b > a { continue }
+      if b == 7 { break }
+      out += "#{a}#{b},"
+    }
+    match array_get(items, a) {
+      some(x) { if x == 5 { break } }
+      none { continue }
+    }
+    out += ";"
+  }
+  out
+}
+
+server fn inside_values(items: Array[Int]) -> Int {
+  var sum = 0
+  for i in items {
+    let value = 10 + if i < 0 { continue } else { i }
+    sum += value
+    if sum > 100 and (if i == 50 { break } else { true }) { sum += 1 }
+  }
+  sum
+}
+
+server fn order(a: String, b: String) -> Array[Bool] { [a < b, a > b, a <= b, a >= b, a == b] }
+server fn letters(text: String) -> Array[String] { [upper(text), lower(text)] }
+server fn part(text: String, first: Int, last: Int) -> String { slice(text, first, last) }
+server fn pieces(text: String, separator: String) -> Array[String] { split(text, separator) }
+server fn glue(items: Array[String], separator: String) -> String { join(items, separator) }
+server fn swap(text: String, from: String, to: String) -> String { replace(text, from, to) }
+server fn position(text: String, part: String) -> Int? { find(text, part) }
+server fn tests(text: String, part: String) -> Array[Bool] {
+  [contains(text, part), starts_with(text, part), ends_with(text, part)]
+}
+server fn whole(value: Float) -> Array[Int] { [round(value), floor(value), ceiling(value)] }
+server fn read_int(text: String) -> Int? { parse_int(text) }
+server fn read_float(text: String) -> Float? { parse_float(text) }
+server fn show(value: Float) -> String { "#{value}|" + float_text(value) }
+server fn divide(a: Float, b: Float) -> String { "#{a / b}" }
+server fn fixed(value: Float, digits: Int) -> String { fixed_text(value, digits) }
+server fn half(value: Int) -> Float { to_float(value) / 2.0 }

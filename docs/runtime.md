@@ -1,6 +1,6 @@
 # Flint runtime reference
 
-A Flint app has two entry files. `browser.fl` defines `mount()` and can import browser bindings. `server.fl` declares shared types and helpers and exposes endpoints with `server fn`. The browser receives types, endpoint signatures, and the helper functions that `browser.fl` calls or names as event handlers, directly or through another helper. It can call the endpoints as typed functions. Endpoint bodies, storage imports, comments, and other helpers stay on the server. The browser entry points `mount`, `mount_failed`, `submit_form`, `submit_failed`, and `collection_row` are always sent, so define them in `browser.fl`. During `flint dev`, the local preview can show the `server.fl` line that caused a build error. Anything in `browser.fl`, or in a helper it calls, is public, so keep secrets out of both.
+A Flint app has two entry files. `browser.fl` defines `mount()` and can import browser bindings. `server.fl` declares shared types and helpers and exposes endpoints with `server fn`. The browser receives types, endpoint signatures, and the helper functions that `browser.fl` calls or names as event handlers without parameters, directly or through another helper. It can call the endpoints as typed functions. Endpoint bodies, storage imports, comments, and other helpers stay on the server. The browser entry points `mount`, `mount_failed`, `submit_form`, `submit_failed`, and `collection_row` are always sent, so define them in `browser.fl`. During `flint dev`, the local preview can show the `server.fl` line that caused a build error. Anything in `browser.fl`, or in a helper it calls, is public, so keep secrets out of both.
 
 The runtime is one Go program with no C code. It runs the compiler with goja, a JavaScript engine written in Go, and server WebAssembly with wazero. Go provides HTTP and storage bindings. The browser adapter requires WebAssembly JavaScript Promise Integration for server calls. Pages have been tested in Chrome on a Mac.
 
@@ -67,7 +67,7 @@ bin/flint.exe dev feedback
 
 ## Live reload
 
-Run `./flint dev <app-directory>` to rebuild when `browser.fl` or `server.fl` changes. Valid builds reload the browser. During a compile error, the preview shows the diagnostic over the last working build and resumes after you save a fix. The same data directory serves every build. The preview reloads the page, so submit any in-progress form before editing its source. Use `flint run` to serve a fixed build.
+Run `./flint dev <app-directory>` to rebuild when `browser.fl`, `server.fl`, or `style.css` changes. Valid builds reload the browser. During a compile error, the preview shows the diagnostic over the last working build and resumes after you save a fix. The same data directory serves every build. The preview reloads the page, so submit any in-progress form before editing its source. Use `flint run` to serve a fixed build.
 
 ## Check an app
 
@@ -89,7 +89,7 @@ Flint compiles the server app once. Each request runs in an isolated WebAssembly
 
 Each request may use up to 256 MB of WebAssembly memory for its records, lists, and text, plus 256 MB for nested calls. Flint has no garbage collector. A request's memory is freed when it ends, and loops reuse space as they go: when a turn of a `while` or `for` loop assigns no text, record, choice, list, or optional value to a variable from outside the loop, the next turn uses the same space again. So a loop that only counts or adds up can run as long as the deadline allows. A loop that builds a list or a text keeps what every turn made until the request ends.
 
-Building a long text by adding to its end shares one buffer, so `out = out + row` copies each row once or a few times. Adding to the front copies the whole text at every step, so a few thousand rows can reach the limit. Text written in the app itself is copied into every request's memory, so it's best to keep more than about 64 KB of it in storage instead. A small waiting request costs the server about 100 KB in all, including its connection. All requests together may add up to 2 GB, or what `FLINT_MEMORY` says, beyond their first 64 KB of memory and first 32 KB of nested calls. Records being read from storage count for eight times their size until they are in the request, and one read may return at most 32 MB of them. The limit doesn't count connections, request bodies, or the temporary copies made while writing JSON. Near that limit the server returns 503 to new requests, and a running request that needs more fails with a server error.
+Building a long text by adding to its end shares one buffer, so `out = out + row` copies each row once or a few times. Adding to the front copies the whole text at every step, so a few thousand rows can reach the limit. Text written in the app itself is copied into every request's memory, so it's best to keep more than about 64 KB of it in storage instead. A small waiting request costs the server about 100 KB in all, including its connection. All requests together may add up to 2 GB, or what `FLINT_MEMORY` says, beyond their first 64 KB of memory and first 32 KB of nested calls. Records being read from storage count for eight times their size until they are in the request, and one read may return at most 32 MB of them. Each piece of text in a `split` or `join` counts for 128 bytes while it runs. The limit doesn't count connections, request bodies, or the temporary copies made while writing JSON. Near that limit the server returns 503 to new requests, and a running request that needs more fails with a server error.
 
 A request has five seconds. Compiled code can't be interrupted, so the compiler adds a countdown to every loop and function, and the server checks the deadline each time it runs out. Loops take from the countdown 64 turns at a time. Copying or comparing a lot of data counts as extra steps. Sending the reply has its own limit of 60 seconds, so a browser on a very slow connection can lose a reply of many megabytes partway.
 
@@ -105,20 +105,39 @@ SQLite uses write-ahead logging, separate read connections, and one writer. Read
 
 In browser code, write `import std.browser` to use DOM and event functions such as `element`, `set_text`, `on_submit`, and `document_title`. The definitions are in [std/browser.fl](../std/browser.fl).
 
-For a typed browser form, import `std.form[MyRecord]`. The compiler generates `MyRecordLabels` with one string label per member in declaration order. Pass those labels to `bind_form(parent, id, labels, button_text)`. The runtime renders the controls and passes a `MyRecord` to `fn submit_form(input: MyRecord) -> Bool`. This prototype binds one record type per page and supports `String`, `Int`, `Float`, and `Bool` fields. `String?`, `Int?`, and `Float?` fields may be left blank, which gives `none`. [The feedback walkthrough](../feedback/README.md#add-a-required-field) shows what happens when the record changes.
+A button names the function to call and the text to give it:
+
+```flint
+button(row, "Remove", "remove_note", note.id, "remove_failed")
+
+fn remove_note(id: String) -> Bool {
+  delete_note(id)
+  refresh()
+}
+```
+
+`remove_failed` runs when `remove_note` stops with an error, such as a lost connection. Pass `""` to leave it out. More clicks are ignored until the first one finishes. `on_click` does the same for any element, and `on_change` calls a function without parameters after someone changes a control. When the name is written right there as text, the compiler checks that the function exists and fits. Write click handlers in `browser.fl`. One in `server.fl` isn't sent to the page, because a function there that takes text may be private. A page can't start a server function by name, so call it from a function in `browser.fl`.
+
+`text_area`, `select_field`, and `date_field` add those controls. Read them with `text_value` and fill them with `set_value`.
+
+Put a `style.css` beside `browser.fl` to style the app. It loads after Flint's own styles, so its rules win, and it can change the colors by setting `--accent`, `--bg`, `--panel`, `--line`, `--muted`, and `--ink` on `:root`. Anyone who can open the app can read this file.
+
+For a typed browser form, import `std.form[MyRecord]`. The compiler generates `MyRecordLabels` with one string label per member in declaration order. Pass those labels to `bind_form(parent, id, labels, button_text)`. The runtime renders the controls and passes a `MyRecord` to `fn submit_form(input: MyRecord) -> Bool`. This prototype binds one record type per page and supports `String`, `Int`, `Long`, `Float`, `Decimal`, and `Bool` fields. Optional fields such as `String?` may be left blank, which gives `none`. A `String` field starts as one line of text. After `bind_form`, call `form_multiline(id, field)`, `form_choices(id, field, choices)`, or `form_date(id, field)` to change its control. A date control holds only a day, so a saved full time becomes its day when the form is saved. If a saved value is no longer one of the choices, it's added to the list, so saving the form again keeps it. [The feedback walkthrough](../feedback/README.md#add-a-required-field) shows what happens when the record changes.
 
 For a list with editing, import `std.collection[Entry]` alongside `std.browser` and a typed form. The entry needs `id: String` and `draft` of the form's record type. Define `fn collection_row(parent: String, entry: Entry) -> Bool` to render one row. The library provides `collection_render` for the list, `collection_open` to populate the selected record, and `collection_after_save` to clear a create form or refill an edit form. The app owns the list query and save handler. See [Flint Issues](../issues/README.md).
 
-On the server, write `import std.storage[MyRecord]` once per app, using the record type you want to persist. It provides `new_id`, `utc_now`, and storage functions:
+On the server, write `import std.storage[MyRecord]`, using the record type you want to persist. To save more than one kind, name the others, as in `import std.storage[Note] as notes`. It provides `new_id`, `utc_now`, and storage functions:
 
 - `storage_exists(key: String) -> Bool` checks for a saved record by key without reading the list.
 - `storage_write(key: String, record: MyRecord) -> Bool` saves one JSON record atomically under an app-local key.
 - `storage_delete(key: String) -> Bool` removes a record. It returns `false` when there is none.
-- `storage_list(defaults: MyRecord, sort_field: String, legacy_sort_field: String) -> Array[MyRecord]` reads records, fills missing fields from the template, and optionally sorts descending by a string field. Pass empty strings to omit sorting or the legacy field alias. Storage uses one directory per app.
+- `storage_list(defaults: MyRecord, sort_field: String, legacy_sort_field: String) -> Array[MyRecord]` reads records, fills missing fields from the template, and optionally sorts descending by a string field. Pass empty strings to omit sorting or the legacy field alias. Records without a name are in the app's data folder, and named ones each have a folder inside it.
 
 The declarations live in [std/storage.fl](../std/storage.fl). An `extern fn` declaration is still available when defining new host bindings.
 
-On the server, `import std.sqlite[MyRecord]` opens an embedded SQLite database at `data/app.sqlite3` by default. One app database stores one imported record type. Flint creates the `records` table with an `id` text primary key and a `record` JSON text column. The first startup imports legacy JSON records from the same directory in one transaction and keeps the original files.
+On the server, `import std.sqlite[MyRecord]` opens an embedded SQLite database at `data/app.sqlite3` by default. To keep more than one type of record, name each import: `import std.sqlite[Person] as people` gives those records a table called `people` and functions such as `people_save` and `people_find`. All of them share one database, so `sqlite_begin` and `sqlite_commit` can group saves to several tables. `import std.storage[Note] as notes` works the same way and keeps its files in a folder called `notes`. The name decides where the records are, so changing it later starts an empty table and leaves the old one as it was. Adding a name to an import that already has records does the same, so name the one you're adding instead.
+
+Without a name, Flint creates the `records` table with an `id` text primary key and a `record` JSON text column. The first startup imports legacy JSON records from the same directory in one transaction and keeps the original files. If there are also records with names, or an earlier version of the app had some, Flint can't tell whose those files are. It then stops at startup, changes no records, and says where to move them. Files moved to a folder called `records` become the records without a name.
 
 - `sqlite_exists(key: String) -> Bool` checks the key. `sqlite_save(key: String, record: MyRecord) -> Bool` inserts or updates a record. Both bind the key as a parameter.
 - `sqlite_find(key: String) -> MyRecord?` reads a record by key and returns `none` when the key is absent. `sqlite_get(key: String) -> Array[MyRecord]` does the same with a list.
@@ -184,7 +203,7 @@ server fn forecast(city: String) -> ForecastResult {
 - `url_encode(value: String) -> String` makes a value safe to put in an address.
 - `secret(name: String) -> String` reads a key from the server's environment. If it isn't set, the call fails and the server's log names it. Browser code can't call it. Don't return a key from a server function.
 
-`import std.json[Forecast]` adds `forecast_from_json(text: String) -> Forecast?` and `forecast_to_json(value: Forecast) -> String`. A record named `DayPlan` gets `day_plan_from_json`. Import it once for each record you need. Reading returns `none` when the text isn't JSON, is over 1 MB, or doesn't fit the type. Extra fields are ignored. A field the service may leave out or send as null needs an optional type, such as `high: Float?`. An `Int` holds up to 2,147,483,647, so a service's larger numbers don't fit.
+`import std.json[Forecast]` adds `forecast_from_json(text: String) -> Forecast?` and `forecast_to_json(value: Forecast) -> String`. A record named `DayPlan` gets `day_plan_from_json`. Import it once for each record you need. Reading returns `none` when the text isn't JSON, is over 1 MB, or doesn't fit the type. Extra fields are ignored. A field the service may leave out or send as null needs an optional type, such as `high: Float?`. An `Int` holds up to 2,147,483,647, so use a `Long` field for a service's larger numbers.
 
 `import std.time` adds `wait_ms(ms: Int) -> Bool`, which waits without using the processor.
 

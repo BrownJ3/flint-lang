@@ -1,10 +1,4 @@
 // Requires expressions.fl. JavaScript only supplies tokens and stores AST nodes.
-extern fn token_value(cursor: Int) -> String
-extern fn require_kind(cursor: Int, kind: String, description: String) -> Int
-extern fn syntax_error(cursor: Int, message: String) -> Int
-extern fn sequence() -> Int
-extern fn append_node(list: Int, node: Int) -> Bool
-extern fn syntax(kind: String, cursor: Int, a: Int, b: Int, c: Int) -> Int
 extern fn annotate(node: Int, kind: String) -> Int
 extern fn parameter(cursor: Int, kind: String) -> Int
 extern fn function_node(cursor: Int, params: Int, kind: String, server_token: Int, body: Int, opening: Int, closing: Int) -> Int
@@ -19,12 +13,6 @@ type ParsedLoop {
   item: Int
   body: Int
   next: Int
-}
-
-fn skip_lines(cursor: Int) -> Int {
-  var next = cursor
-  while token_kind(next) == "newline" { next = next + 1 }
-  next
 }
 
 fn end_line(cursor: Int) -> Int {
@@ -91,6 +79,7 @@ fn parse_name_or_if(cursor: Int) -> ParsedExpression {
       let args = parse_args(next + 1)
       ParsedExpression(syntax("push", cursor, args.node, -1, -1), args.next)
     } else {
+      no_method(member, token_value(cursor))
       ParsedExpression(syntax("field", cursor, member, -1, -1), next)
     }
   } else {
@@ -101,11 +90,16 @@ fn parse_name_or_if(cursor: Int) -> ParsedExpression {
 fn braced_block(cursor: Int) -> ParsedExpression {
   let first = require_kind(cursor, "{", "an opening brace")
   let body = parse_block(first, "}", false)
+  // The next declaration, or the end of the file, shows that a brace was left open.
+  if starts_declaration(body.next) {
+    syntax_hint(cursor, "This brace is never closed.", "Add a } where the block should end.")
+  }
   ParsedExpression(body.node, require_kind(body.next, "}", "a closing brace"))
 }
 
 fn parse_if(cursor: Int, braces: Bool) -> ParsedExpression {
   let condition = parse_expression(cursor + 1, 1)
+  check_condition(condition.next)
   var no = -1
   if braces or token_kind(condition.next) == "{" {
     let yes = braced_block(condition.next)
@@ -191,6 +185,7 @@ fn parse_list(cursor: Int, game_list: Bool) -> ParsedExpression {
 
 fn parse_while(cursor: Int) -> ParsedExpression {
   let condition = parse_expression(cursor + 1, 1)
+  check_condition(condition.next)
   if token_kind(condition.next) == "{" {
     let body = braced_block(condition.next)
     ParsedExpression(syntax("while", cursor, condition.node, body.node, -1), body.next)
@@ -216,8 +211,23 @@ fn parse_together(cursor: Int) -> ParsedExpression {
   ParsedExpression(syntax("together", cursor, body.node, -1, -1), body.next)
 }
 
+fn changes_value(kind: String) -> Bool { kind == "+=" or kind == "-=" or kind == "*=" or kind == "/=" or kind == "%=" }
+
 fn parse_name_statement(cursor: Int) -> ParsedExpression {
   let next_kind = token_kind(cursor + 1)
+  // total += price means total = total + price.
+  if changes_value(next_kind) {
+    let amount = parse_expression(cursor + 2, 1)
+    let whole = syntax("change", cursor + 1, syntax("read", cursor, -1, -1, -1), amount.node, -1)
+    return ParsedExpression(syntax("assign", cursor, whole, -1, -1), amount.next)
+  }
+  if next_kind == "." and changes_value(token_kind(cursor + 3)) {
+    let part = cursor + 2
+    let after_part = require_kind(part, "name", "a field name")
+    let amount = parse_expression(after_part + 1, 1)
+    let whole = syntax("change", after_part, syntax("field", cursor, part, -1, -1), amount.node, -1)
+    return ParsedExpression(syntax("write", cursor, part, whole, -1), amount.next)
+  }
   if next_kind == "=" {
     let value = parse_expression(cursor + 2, 1)
     ParsedExpression(syntax("assign", cursor, value.node, -1, -1), value.next)
@@ -259,6 +269,7 @@ fn parse_statement(cursor: Int) -> ParsedExpression {
     ParsedExpression(syntax("return", cursor, value.node, -1, -1), value.next)
   } else if kind == "while" { parse_while(cursor) }
   else if kind == "for" { parse_for(cursor) }
+  else if kind == "break" or kind == "continue" { ParsedExpression(syntax(kind, cursor, -1, -1, -1), cursor + 1) }
   else if kind == "together" { parse_together(cursor) }
   else if kind == "let" or kind == "var" { parse_binding(cursor, kind) }
   else if kind == "name" { parse_name_statement(cursor) }
@@ -267,7 +278,18 @@ fn parse_statement(cursor: Int) -> ParsedExpression {
 
 fn block_ended(cursor: Int, close: String, allow_else: Bool) -> Bool {
   let kind = token_kind(cursor)
-  kind == close or kind == "eof" or (allow_else and kind == "else")
+  kind == close or kind == "eof" or (allow_else and kind == "else") or (close == "}" and starts_declaration(cursor))
+}
+
+fn starts_declaration(cursor: Int) -> Bool {
+  let kind = token_kind(cursor)
+  kind == "eof" or kind == "fn" or kind == "server" or kind == "type" or kind == "choice" or kind == "import" or kind == "extern"
+}
+
+// One = gives a variable a value, and two compare.
+fn check_condition(cursor: Int) -> Bool {
+  if token_kind(cursor) == "=" { syntax_hint(cursor, "Use == to compare two values.", "One = gives a variable a new value.") }
+  true
 }
 
 fn parse_block(cursor: Int, close: String, allow_else: Bool) -> ParsedExpression {
@@ -293,7 +315,13 @@ fn parse_import(cursor: Int) -> Int {
     record = next + 1
     next = expect_token(require_kind(record, "name", "a record type"), "]")
   }
-  add_declaration("import", syntax("import", cursor, module, record, -1))
+  // import std.sqlite[Person] as people keeps these records on their own, under that name.
+  var kept = -1
+  if token_kind(next) == "name" and token_value(next) == "as" {
+    kept = next + 1
+    next = require_kind(kept, "name", "a name for these records")
+  }
+  add_declaration("import", syntax("import", cursor, module, record, kept))
   next
 }
 

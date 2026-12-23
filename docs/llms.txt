@@ -4,14 +4,14 @@ Run `flint check . --json` from the app directory (or run `./flint check <app> -
 
 ## App and syntax
 
-- Write browser.fl and server.fl. server.fl contains shared types, validation, and server fn endpoints. browser.fl defines fn mount() -> Bool and calls server functions directly with typed arguments. Server externs, server endpoint bodies, comments, and helpers that browser.fl never calls or names as event handlers stay on the server. A helper that browser.fl calls is public; never put secrets in it.
+- Write browser.fl and server.fl. server.fl contains shared types, validation, and server fn endpoints. browser.fl defines fn mount() -> Bool and calls server functions directly with typed arguments. Server externs, server endpoint bodies, comments, and helpers that browser.fl never calls or names as event handlers without parameters stay on the server. A helper that browser.fl calls is public; never put secrets in it.
 - New code uses fn name(arg: Type) -> Type { ... }. End statements with a line break. The last expression is the result. return value exits early.
-- Types: Int (signed 32-bit; a result that doesn't fit stops the call with an error), Float, Bool, String, Array[T], named records and choices. Use true and false. Boolean operators are and and or. Arithmetic operands must have the same numeric type. Use + for String concatenation.
-- let name = value declares an immutable local. var name = value declares a mutable local. Add a type with let name: Type = value; it is required when the value is [] and nothing else gives the type. name = next updates a var of the same type. Parameters are immutable. Locals have block scope; shadowing a visible name is an error.
-- type Person { name: String } declares a record. Person("Ada") constructs it in field order. Read a field with person.name.
+- Types: Int (signed 32-bit; a result that doesn't fit stops the call with an error), Long (whole numbers to 9007199254740991), Float, Decimal (exact, 4 decimal places, to 500 billion; use it for money), Bool, String, Array[T], named records and choices. Use true and false. Boolean operators are and, or, and not; there is no !, &&, or ||. Arithmetic operands must have the same numeric type; convert with to_float, to_long, to_decimal, or round. A number literal becomes Long or Decimal where one is needed: let price: Decimal = 19.99, price * 2. % works on Int and Long only. Put values in text with "Hello #{name}, #{count}" (String or any number; one line; write \#{ for the characters themselves). Compare String with ==, <, and the rest, by character number.
+- let name = value declares an immutable local. var name = value declares a mutable local. Add a type with let name: Type = value; it is required when the value is [] and nothing else gives the type. name = next updates a var of the same type, and += -= *= /= %= work too. Parameters are immutable. Locals have block scope; shadowing a visible name is an error.
+- type Person { name: String } declares a record. Person("Ada") constructs it in field order. Read a field of any value: person.home.city or find(id).name. Records never change: person with { name: "Grace", age: 3 } makes a changed copy. Call functions as f(x), never x.f().
 - choice Lookup { found: Person
  missing: String } declares typed outcomes. Construct with found(person) or missing("reason"). Use match result { found(person) { person.name } missing(message) { message } }. Cover every case.
-- Use if condition { value } else { other } for a value. Conditions are Bool; both result branches must agree. while condition { ... } loops.
+- Use if condition { value } else { other } for a value. Conditions are Bool; both result branches must agree. while condition { ... } loops. break and continue work in while and for.
 - let clean = validate(input)? unwraps the first case of a two-case choice. The second payload returns early through the unique non-success case of the enclosing function's result choice with the same payload type.
 - Lists are Array[T] values. [a, b] builds one and [] is empty where the type is known. for item in items { ... } visits each item; item is immutable and the loop has no value. array_append returns a new list, so assign it: items = array_append(items, item). array_count gives the length. array_at indexes from zero and fails when out of range; array_get returns T? instead, but can't read an Array[T?]. There is no map, filter, or items[0].
 - T? is a value that may be missing: nickname: String?. Make one with some(value) or none; a plain value never converts by itself, and none needs a known type. Read it with match person.nickname { some(short) { short } none { person.name } } or value_or(person.nickname, "-"). Comparing, adding, or reading a field of a T? is an error; there is no == none. T?? is not allowed. none is null in JSON, and a missing optional field reads as none, so add new fields to saved records as optional.
@@ -25,6 +25,37 @@ Run `flint check . --json` from the app directory (or run `./flint check <app> -
 length(s: String) -> Int
 trim(s: String) -> String
 int_text(n: Int) -> String
+float_text(n: Float) -> String
+fixed_text(n: Float, digits: Int) -> String
+parse_int(s: String) -> Int?
+parse_float(s: String) -> Float?
+parse_long(s: String) -> Long?
+parse_decimal(s: String) -> Decimal?
+to_float(n: Int) -> Float (also Long, Decimal)
+to_long(n: Int) -> Long
+to_int(n: Long) -> Int
+to_decimal(n: Int) -> Decimal (also Long, Float)
+round(n: Float) -> Int (also Decimal, as do floor, ceiling, and fixed_text)
+floor(n: Float) -> Int
+ceiling(n: Float) -> Int
+round_to(n: Decimal, digits: Int) -> Decimal
+split(s: String, separator: String) -> Array[String]
+join(items: Array[String], separator: String) -> String
+replace(s: String, from: String, to: String) -> String
+contains(s: String, part: String) -> Bool
+starts_with(s: String, part: String) -> Bool
+ends_with(s: String, part: String) -> Bool
+find(s: String, part: String) -> Int?
+slice(s: String, start: Int, end: Int) -> String
+upper(s: String) -> String
+lower(s: String) -> String
+Dates are text such as 2026-12-31. A full time such as utc_now() also works and counts as its day. none means the text isn't a real date.
+utc_today() -> String
+valid_date(date: String) -> Bool
+add_days(date: String, days: Int) -> String?
+add_months(date: String, months: Int) -> String?
+days_between(from: String, to: String) -> Int?
+weekday(date: String) -> Int? (1 is Monday)
 array_count(a: Array[T]) -> Int
 array_at(a: Array[T], index: Int) -> T
 array_append(a: Array[T], item: T) -> Array[T]
@@ -32,7 +63,7 @@ array_get(a: Array[T], index: Int) -> T?
 value_or(a: T?, fallback: T) -> T
 
 std.storage
-Server only. Stores JSON records on disk. One record type per import. Use new_id() as the key and utc_now() for an ISO timestamp. Pass empty strings for optional sorting or legacy-field names.
+Server only. Stores JSON records on disk. For a second record type, import std.storage[Note] as notes gives notes_write, notes_list, notes_exists, and notes_delete, with new_id and utc_now shared. Use new_id() as the key and utc_now() for an ISO timestamp. Pass empty strings for optional sorting or legacy-field names.
 new_id() -> String
 utc_now() -> String
 storage_write(key: String, record: Record) -> Bool
@@ -41,7 +72,7 @@ storage_exists(key: String) -> Bool
 storage_delete(key: String) -> Bool
 
 std.sqlite
-Server only. The database stores one imported record type in records(id, record). SELECT one JSON record column. Use fixed SQL with ?1, ?2, etc. and bind request values separately with sqlite_query_params.
+Server only. import std.sqlite[Record] stores records in the table records(id, record). To store more types, name each one: import std.sqlite[Person] as people makes the table people(id, record) and people_save, people_find, people_exists, people_update, people_delete, people_query, and people_query_params. new_id, utc_now, sqlite_params, sqlite_bind, sqlite_begin, sqlite_commit, and sqlite_rollback are shared by all. A query can join the tables. SELECT one JSON record column. Use fixed SQL with ?1, ?2, etc. and bind request values separately with sqlite_query_params.
 new_id() -> String
 utc_now() -> String
 sqlite_exists(key: String) -> Bool
@@ -97,18 +128,32 @@ form_field(parent: String, id: String, caption: String, kind: String) -> String
 text_field(parent: String, id: String, caption: String) -> String
 number_field(parent: String, id: String, caption: String) -> String
 checkbox_field(parent: String, id: String, caption: String) -> String
+date_field(parent: String, id: String, caption: String) -> String
+text_area(parent: String, id: String, caption: String) -> String
+select_field(parent: String, id: String, caption: String, choices: Array[String]) -> String
+set_value(id: String, value: String) -> Bool
+button(parent: String, caption: String, handler: String, value: String, failure: String) -> String
+on_click(id: String, handler: String, value: String, failure: String) -> Bool
+on_change(id: String, handler: String, failure: String) -> Bool
+Handlers are names in strings, and the compiler checks them. A click handler takes the value: fn remove_note(id: String) -> Bool. Every other handler, and every failure, takes no parameters and returns Bool. failure runs when the handler stops with an error, such as a lost connection; pass "" for none. Write click handlers in browser.fl. A handler can't be a server function, so wrap it in one that can. Extra clicks are ignored while a click's handler is running.
+Read a select, date, or text area with text_value. A date is text such as 2026-12-24, or "" when blank.
+Put a style.css beside browser.fl to style the app. It loads after Flint's own styles.
 form_submit(parent: String, button_id: String, caption: String, handler: String, failure: String) -> Bool
 query_text(name: String) -> String
 url_encode(value: String) -> String
 link(parent: String, url: String, label: String) -> Bool
 
 std.form
-Browser only. Record is the bound draft type. Labels is the generated <Draft>Labels constructor taking strings in draft field order. Implement fn submit_form(input: Draft) -> Bool. Call form_ready after the initial page data is loaded. Fields are String, Int, Float, Bool, String?, Int?, or Float?; a blank optional field is none.
+Browser only. Record is the bound draft type. Labels is the generated <Draft>Labels constructor taking strings in draft field order. Implement fn submit_form(input: Draft) -> Bool. Call form_ready after the initial page data is loaded. Fields are String, Int, Long, Float, Decimal, or Bool, and every type but Bool can be optional; a blank optional field is none.
 bind_form(parent: String, id: String, labels: Labels, button: String) -> Bool
 form_ready(id: String) -> Bool
 form_message(id: String, message: String) -> Bool
 form_error(id: String, field: String, message: String) -> Bool
 form_fill(id: String, input: Record) -> Bool
+form_choices(id: String, field: String, choices: Array[String]) -> Bool
+form_multiline(id: String, field: String) -> Bool
+form_date(id: String, field: String) -> Bool
+The last three change the control for a String or String? field. Call them after bind_form and before form_fill.
 
 std.collection
 Browser only. Record needs id: String and draft matching std.form. Implement fn collection_row(parent: String, entry: Record) -> Bool to render a row.

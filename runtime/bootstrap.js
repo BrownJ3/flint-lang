@@ -13,8 +13,13 @@ function bootstrapLexer(source, seedCompiler, hosted) {
     emit_token(kind, line, first, last) {
       const token = { line: line + 1, column: first + 1 };
       if (kind === 'invalid') {
-        seedCompiler.diagnostic(token, 'Unexpected character ' + JSON.stringify(active.lines[line][first]) + '.');
+        const character = active.lines[line][first];
+        seedCompiler.diagnostic({ ...token, value: character }, 'Unexpected character ' + JSON.stringify(character) + '.', seedCompiler.characterHint(character));
       }
+      if (kind === 'unfinished_text') {
+        seedCompiler.diagnostic({ ...token, value: active.lines[line][first] }, seedCompiler.unfinishedText, seedCompiler.textHint);
+      }
+      if (kind === 'unfinished_value') seedCompiler.diagnostic(token, seedCompiler.unfinishedValue);
       if (kind === 'newline' || kind === 'eof') {
         active.tokens.push({ kind, ...token });
       } else {
@@ -38,11 +43,16 @@ function parserBridge(state, FlintDiagnostic) {
   const token = cursor => state.tokens[cursor] ?? state.tokens.at(-1);
   const node = handle => state.nodes[handle];
   const store = value => state.nodes.push(value) - 1;
-  function report(cursor, message) {
-    FlintDiagnostic(token(cursor), message);
+  function report(cursor, message, hint) {
+    FlintDiagnostic(token(cursor), message, hint);
   }
   function requireKind(cursor, kind, description = kind) {
-    if (token(cursor).kind !== kind) report(cursor, 'Expected ' + description + '.');
+    const found = token(cursor);
+    if (found.kind !== kind) {
+      // A word such as type means something in Flint, so it can't be a name.
+      const reserved = kind === 'name' && /^[a-z_]+$/.test(found.value ?? '');
+      report(cursor, 'Expected ' + description + '.', reserved ? found.value + ' is a reserved word in Flint, so pick another name.' : undefined);
+    }
     return cursor + 1;
   }
   const shapes = {
@@ -50,6 +60,14 @@ function parserBridge(state, FlintDiagnostic) {
     call: (t, a) => ({ kind: 'call', token: t, args: node(a) }),
     push: (t, a) => ({ kind: 'push', token: t, args: node(a) }),
     field: (t, a) => ({ kind: 'field', token: t, member: token(a) }),
+    access: (t, a) => ({ kind: 'access', token: t, value: node(a) }),
+    not: (t, a) => ({ kind: 'not', token: t, value: node(a) }),
+    template: (t, a) => ({ kind: 'template', token: t, parts: node(a) }),
+    with: (t, a, b) => ({ kind: 'with', token: t, value: node(a), changes: node(b) }),
+    // The operator in += is the character before the equals sign.
+    change: (t, a, b) => ({ kind: 'binary', token: { ...t, kind: t.value[0], value: t.value[0] }, left: node(a), right: node(b) }),
+    break: t => ({ kind: 'break', token: t }),
+    continue: t => ({ kind: 'continue', token: t }),
     if: (t, a, b, c) => ({ kind: 'if', token: t, condition: node(a), yes: node(b), no: c < 0 ? null : node(c) }),
     match: (t, a, b) => ({ kind: 'match', token: t, value: node(a), cases: node(b) }),
     case: (t, a, b) => ({ tag: t, binding: a < 0 ? null : token(a), body: node(b) }),
@@ -65,7 +83,7 @@ function parserBridge(state, FlintDiagnostic) {
     write: (t, a, b) => ({ kind: 'write', token: t, member: token(a), value: node(b) }),
     game_list: (t, a, b) => ({ kind: 'list', lifetime: 'game', token: t, item: token(a), capacity: token(b) }),
     frame_list: (t, a, b) => ({ kind: 'list', lifetime: 'frame', token: t, item: token(a), capacity: token(b) }),
-    import: (t, a, b) => ({ token: t, module: token(a).value, record: b < 0 ? null : token(b) }),
+    import: (t, a, b, c) => ({ token: t, module: token(a).value, record: b < 0 ? null : token(b), name: c < 0 ? null : token(c) }),
     record: (t, a) => ({ token: t, fields: node(a) }),
     frame: (t, a, b) => ({ token: { ...t, value: 'frame' }, params: [{ token: token(a), type: 'Float' }], body: node(b) })
   };
@@ -78,6 +96,8 @@ function parserBridge(state, FlintDiagnostic) {
     expect_token: requireKind,
     require_kind: requireKind,
     syntax_error: report,
+    syntax_hint: report,
+    change_node: (cursor, value) => store({ token: token(cursor), value: node(value) }),
     leaf_node: (kind, cursor) => store({ kind, token: token(cursor) }),
     propagate_node: (cursor, operand) => store({ kind: 'propagate', token: token(cursor), value: node(operand) }),
     negate_node: (cursor, operand) => store({ kind: 'negate', token: token(cursor), value: node(operand) }),

@@ -17,6 +17,17 @@ Whole numbers are now checked for overflow, which none of these numbers include.
 
 With 10,000 calls waiting 1 s, all of them answer 10,000 calls a second, in one pass each. Memory then was 1,007 MB for Flint, 549 MB for Elixir, 377 MB for Go, and 1,016 MB for Node with 6 processes.
 
+## After text, decimals, and overflow checks, 2026-12-22
+
+The middle of three passes of Flint at `b821a83`, then Elixir, on the same computer. These include the overflow checks.
+
+| Calls a second | Flint | Elixir |
+| --- | --- | --- |
+| Quick call, 100 clients | 139,000 | 142,000 |
+| Read a 1,000-item list 100 times, 12 clients | 26,300 | 9,500 |
+| 10,000 clients, each call waits 1 s | 10,000 | 10,000 |
+| Memory with 10,000 calls waiting | 965 MB | 550 MB |
+
 ## Results, 2026-12-21
 
 The middle of three passes on an Apple M2 Pro, on battery. Each server had 6 cores and the client had 4. Higher is better, except for memory.
