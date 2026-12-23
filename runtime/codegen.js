@@ -1,6 +1,13 @@
 'use strict';
 
+// Count a number's ten thousandths from its digits, so none are lost.
+function decimalUnits(text) {
+  const [whole, places = ''] = text.split('.');
+  return Number(whole + places.slice(0, 4).padEnd(4, '0'));
+}
+
 function outputBridge(context) {
+  const { literalText } = context;
   const { functions, imports, signatures, hosted, frameLists, gameLists, checkedTypes, propagations, offset, builtins = [], heap, checksNumbers = false } = context;
   const nodes = [];
   const ids = new WeakMap();
@@ -20,6 +27,7 @@ function outputBridge(context) {
   let localTypes = [];
   let makerSlots = new Map();
   let turnSlot = -1;
+  let sumSlots = new Map();
   // In memory, each literal is a finished string placed before the heap.
   const literalStart = heap?.literals ?? 0;
   const literalData = [];
@@ -27,6 +35,17 @@ function outputBridge(context) {
   const align = size => Math.ceil(size / 8) * 8;
   // One entry for the function and one for each loop around the code being written.
   let regions = [];
+  // Blocks open inside the loop being written, with the counts of the loops around it.
+  let nesting = 0;
+  let loops = [];
+  function hasContinue(node) {
+    if (Array.isArray(node)) return node.some(hasContinue);
+    if (!node || typeof node !== 'object') return false;
+    if (node.kind === 'continue') return true;
+    // A loop inside this one keeps its own continue.
+    if (['while', 'for', 'each'].includes(node.kind)) return false;
+    return Object.entries(node).some(([key, part]) => key !== 'token' && hasContinue(part));
+  }
   const newBuffer = (bytes = []) => buffers.push(bytes) - 1;
   function id(node) {
     if (!node) return -1;
@@ -83,7 +102,7 @@ function outputBridge(context) {
   const checkedParts = new WeakSet();
   function wideSize(node) {
     const op = token(node).value;
-    if (node.kind !== 'binary' || op === '/' || checkedTypes.get(node) !== 'Int') return 31;
+    if (node.kind !== 'binary' || op === '/' || op === '%' || checkedTypes.get(node) !== 'Int') return 31;
     if (!wideSizes.has(node)) {
       const combine = (left, right) => op === '*' ? left + right : Math.max(left, right) + 1;
       const size = combine(wideSize(node.left), wideSize(node.right));
@@ -154,7 +173,7 @@ function outputBridge(context) {
       builtin_count: () => builtins.length,
       builtin_info(index) {
         const fn = entries[index];
-        return { work: fn.work ?? '', size: fn.size ?? 0, tag: fn.tag ?? -1 };
+        return { work: fn.work ?? '', size: fn.size ?? 0, tag: fn.tag ?? -1, precise: Boolean(fn.precise) };
       },
       builtin_offset: (index, param) => entries[index].offsets[param],
       heap_start: () => heap ? Math.max(heap.start, literalStart + literalData.length) : 0,
@@ -178,11 +197,11 @@ function outputBridge(context) {
         return region.allocates && region.lowest >= mark;
       },
       note_call(index) {
-        if (regions.length && !['at', 'equal'].includes(entries[index].work)) regions.at(-1).allocates = true;
+        if (regions.length && !entries[index].precise && !['at', 'equal', 'compare', 'to_float', 'round', 'floor', 'ceiling'].includes(entries[index].work)) regions.at(-1).allocates = true;
         return true;
       },
       note_assign(slot, kind) {
-        if (!['Int', 'Float', 'Bool'].includes(kind)) regions.at(-1).lowest = Math.min(regions.at(-1).lowest, slot);
+        if (!['Int', 'Float', 'Bool', 'Long', 'Decimal'].includes(kind)) regions.at(-1).lowest = Math.min(regions.at(-1).lowest, slot);
         return true;
       },
       check_index: () => heap?.check ?? -1,
@@ -207,9 +226,12 @@ function outputBridge(context) {
         localTypes = [];
         makerSlots = new Map();
         turnSlot = -1;
+        sumSlots = new Map();
         fieldNames = findFieldNames(fn.body);
         if (!heap) fieldNames = new Set();
         regions = [{ lowest: Infinity, allocates: false }];
+        nesting = 0;
+        loops = [];
         params = fn.params;
         paramCount = params.length;
         const locals = new Map(fn.params.map((param, index) => [param.token.value, { index, list: -1 }]));
@@ -275,6 +297,12 @@ function outputBridge(context) {
         }
         return makerSlots.get(index);
       },
+      // A sum needs these only while its result is checked, so every sum in a function shares them. With
+      // slots of their own, a function with thousands of sums took gigabytes for the browser to load.
+      sum_slot(name, kind) {
+        if (!sumSlots.has(name)) sumSlots.set(name, paramCount + localTypes.push(kind) - 1);
+        return sumSlots.get(name);
+      },
       frame_list: node => listIds.get(frameLists.get(nodes[node])) ?? -1,
       list_bind(scope, name, list) { scopes[scope].lists.set(name, list); return true; },
       list_lookup: (scope, name) => scopes[scope].lists.get(name),
@@ -308,12 +336,12 @@ function outputBridge(context) {
         return { tag: access(choice.tag), payload: access(variant.get), ordinal: variant.ordinal, kind: variant.get.result };
       },
       literal_index(handle) {
-        const value = JSON.parse(token(nodes[handle]).value);
+        const value = literalText(token(nodes[handle]));
         const index = hosted.literals.indexOf(value);
         return index < 0 ? hosted.literals.push(value) - 1 : index;
       },
       literal_address(handle) {
-        const value = JSON.parse(token(nodes[handle]).value);
+        const value = literalText(token(nodes[handle]));
         if (!literalAddresses.has(value)) {
           const text = encoder.encode(value);
           const address = literalStart + literalData.length;
@@ -334,7 +362,16 @@ function outputBridge(context) {
       checks_numbers: () => checksNumbers,
       checked_parts: handle => checkedParts.has(nodes[handle]),
       safe_step: handle => safeSteps.has(nodes[handle]),
-      literal_float: handle => Number(token(nodes[handle]).value),
+      empty_text: handle => literalText(token(nodes[handle])) === '',
+      nest(change) { nesting += change; return true; },
+      enter_loop() { loops.push(nesting); nesting = 0; return true; },
+      exit_loop() { nesting = loops.pop(); return true; },
+      open_blocks: () => nesting,
+      continues: handle => hasContinue(nodes[handle].body),
+      chosen_function: handle => nodes[handle].target?.index ?? -1,
+      param_name: (index, param) => entries[index].params[param].token.value,
+      // A Decimal in the code counts ten thousandths, like every other Decimal in a call.
+      literal_float: handle => nodes[handle].precise === 'Decimal' ? decimalUnits(token(nodes[handle]).value) : Number(token(nodes[handle]).value),
       emitter_error(message) { throw new Error(message); }
     }
   };
@@ -347,7 +384,7 @@ function bootstrapCodegen(source, seedCompiler, hosted) {
     [name, (...args) => active[name](...args)]));
   const emitter = hosted.load(source, seedCompiler, bindings);
   return context => {
-    const bridge = outputBridge(context);
+    const bridge = outputBridge({ ...context, literalText: seedCompiler.literalText });
     const previous = active;
     active = bridge.bindings;
     try {

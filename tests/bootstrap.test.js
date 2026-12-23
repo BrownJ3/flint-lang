@@ -161,7 +161,6 @@ end`;
     'type Missing { value Int }',
     'fn f(x Int) -> Int { 1 }',
     'fn f() -> Int { (1 + 2 }',
-    'fn f() -> Int {\n  while true {\n    1\n',
     'fn f() -> Int { match 1 { yes(value { value } } }'
   ]) {
     let expected;

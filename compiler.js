@@ -1,9 +1,11 @@
 'use strict';
 
 const Flint = (() => {
-  const types = { Int: 0x7f, Float: 0x7c, Bool: 0x7f };
+  const types = { Int: 0x7f, Float: 0x7c, Bool: 0x7f, Long: 0x7c, Decimal: 0x7c };
+  // These take 8 bytes and the rest take 4.
+  const isWide = type => types[type] === 0x7c;
   const own = (object, key) => Object.hasOwn(object, key);
-  const keywords = new Set(['import', 'fn', 'def', 'if', 'else', 'end', 'true', 'false', 'type', 'game', 'each_frame', 'do', 'extern', 'server', 'while', 'for', 'and', 'or', 'choice', 'match', 'return', 'let', 'var']);
+  const keywords = new Set(['import', 'fn', 'def', 'if', 'else', 'end', 'true', 'false', 'type', 'game', 'each_frame', 'do', 'extern', 'server', 'while', 'for', 'and', 'or', 'choice', 'match', 'return', 'let', 'var', 'not', 'break', 'continue', 'together']);
   const operators = new Map([
     ['or', [1]], ['and', [2]],
     ['==', [3, 0x46, 0x61]], ['!=', [3, 0x47, 0x62]],
@@ -22,26 +24,57 @@ const Flint = (() => {
   function lex(source) {
     const tokens = [];
     const lines = source.split(/\r\n?|\n/);
-    const pattern = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|[ \t]+|#[^\n]*|\/\/[^\n]*|\d+(?:\.\d+)?|[a-zA-Z_][a-zA-Z_0-9]*|->|==|!=|<=|>=|[{}():,+*/=<>?.\[\]|-]/y;
+    const pattern = /[ \t]+|#[^\n]*|\/\/[^\n]*|\d+(?:\.\d+)?|[a-zA-Z_][a-zA-Z_0-9]*|->|[=!<>+\-*\/%]=|[{}():,+*/%=<>?.\[\]|-]/y;
+    // Text up to its closing quote, or up to a value written inside it as #{value}.
+    const text = /(?:[^"\\\x00-\x1f#]|#(?!\{)|\\(?:["\\/bfnrt#]|u[0-9a-fA-F]{4}))*("|#\{)/y;
     for (const [index, line] of lines.entries()) {
+      // One entry for each value in text around this place: how many braces are open inside it.
+      const open = [];
       for (let offset = 0; offset < line.length;) {
-        pattern.lastIndex = offset;
         const token = { line: index + 1, column: offset + 1 };
+        const resumes = line[offset] === '}' && open.at(-1) === 0;
+        if (line[offset] === '"' || resumes) {
+          text.lastIndex = offset + 1;
+          const match = text.exec(line);
+          if (!match) fail({ ...token, value: line[offset] }, unfinishedText, textHint);
+          const value = line.slice(offset, text.lastIndex);
+          const ends = match[1] === '"';
+          if (resumes && ends) open.pop();
+          if (!resumes && !ends) open.push(0);
+          tokens.push({ ...token, kind: resumes ? ends ? 'text_close' : 'text_next' : ends ? 'string' : 'text_open', value });
+          offset = text.lastIndex;
+          continue;
+        }
+        pattern.lastIndex = offset;
         const match = pattern.exec(line);
-        if (!match) fail(token, 'Unexpected character ' + JSON.stringify(line[offset]) + '.');
+        if (!match) fail({ ...token, value: line[offset] }, 'Unexpected character ' + JSON.stringify(line[offset]) + '.', characterHint(line[offset]));
         const value = match[0];
         offset = pattern.lastIndex;
         if (/^[ \t#]/.test(value) || value.startsWith('//')) continue;
-        const kind = value.startsWith('"') ? 'string' : /^\d/.test(value) ? 'number' :
+        if (open.length && value === '{') open[open.length - 1]++;
+        if (open.length && value === '}') open[open.length - 1]--;
+        const kind = /^\d/.test(value) ? 'number' :
           /^[a-zA-Z_]/.test(value) && !keywords.has(value) ? 'name' : value;
         tokens.push({ ...token, kind, value });
       }
+      if (open.length) fail({ line: index + 1, column: line.length + 1 }, unfinishedValue);
       tokens.push({ kind: 'newline', line: index + 1, column: line.length + 1 });
     }
     tokens.push({ kind: 'eof', line: lines.length + 1, column: 1 });
     return tokens;
   }
-
+  const unfinishedText = 'This text needs a closing quote on the same line.';
+  const textHint = 'Write a line break as \\n, a quote as \\" and a backslash as \\\\.';
+  const unfinishedValue = 'Finish this #{value} with } on the same line.';
+  function characterHint(character) {
+    return { '!': 'Write not in front of a condition.', '&': 'Write and between two conditions.',
+      "'": 'Put text in double quotes.', '`': 'Put text in double quotes.', ';': 'End a statement with a line break.' }[character] ?? '';
+  }
+  // The text a token stands for. A piece of text around #{value} starts or ends at a brace instead of a quote.
+  function literalText({ kind, value }) {
+    const inside = value.slice(1, kind === 'text_open' || kind === 'text_next' ? -2 : -1);
+    return JSON.parse('"' + inside.replace(/\\(.)/g, (pair, part) => part === '#' ? '#' : pair) + '"');
+  }
   function parse(tokens, makeExpressionParser) {
     let index = 0;
     const peek = () => tokens[index];
@@ -443,7 +476,7 @@ const Flint = (() => {
         }
         case 'string': {
           if (!hosted) fail(token, 'String literals need the hosted Flint runtime.');
-          const value = JSON.parse(name);
+          const value = literalText(token);
           let index = hosted.literals.indexOf(value);
           if (index < 0) index = hosted.literals.push(value) - 1;
           type = 'String';
@@ -713,18 +746,25 @@ const Flint = (() => {
   }
 
   function compileGame(source, { host = false, target = 'server', memory = false, wraps = false, library = {}, tokenize = lex, makeExpressionParser, parseProgram, checkProgram, emitModule } = {}) {
+    const called = new Set();
     const parseSource = text => {
       const tokens = tokenize(text);
+      for (const name of calledNames(tokens)) called.add(name);
       return parseProgram ? parseProgram(tokens) : parse(tokens, makeExpressionParser);
     };
     const { functions: declarations, records, choices, lists, libraryImports } = parseSource(source);
     const seen = new Set();
     let formBinding;
-    for (const { token, module, record } of libraryImports) {
+    const libraryNames = new Set(), keptNames = new Set();
+    const usesSqlite = libraryImports.some(entry => entry.module === 'sqlite');
+    for (const { token, module, record, name: kept } of libraryImports) {
       if (!host) fail(token, 'Standard library imports need the hosted Flint runtime.');
       // std.json names its functions after the record, so an app can import it for several.
-      const imported = module === 'json' && record ? module + '[' + record.value + ']' : module;
-      if (seen.has(imported)) fail(token, 'Duplicate import std.' + imported + '.');
+      const imported = module === 'json' && record ? module + '[' + record.value + ']' : kept ? module + ' as ' + kept.value : module;
+      if (seen.has(imported)) {
+        fail(token, 'Duplicate import std.' + imported + '.', module === 'sqlite' || module === 'storage'
+          ? 'To keep a second type of record, give it a name: import std.' + module + '[' + (record?.value ?? 'Record') + '] as ' + (kept ? 'another_name' : 'its_name') + '.' : '');
+      }
       seen.add(imported);
       if (!['browser', 'storage', 'sqlite', 'form', 'collection', 'http', 'json', 'time'].includes(module)) fail(token, 'Unknown module std.' + module + '.');
       if (module === 'browser' && (record || target !== 'browser')) {
@@ -736,6 +776,17 @@ const Flint = (() => {
         if (!record || !records.some(entry => entry.token.value === record.value)) {
           fail(token, 'Use import std.' + module + '[Record] with a declared record type.');
         }
+      }
+      if (kept) {
+        if (module !== 'storage' && module !== 'sqlite') fail(kept, 'Only std.sqlite and std.storage can be given a name with as.');
+        const problem = keptNameProblem(kept.value);
+        if (problem) fail(kept, problem, 'Use small letters, digits, and _, such as people or blog_posts.');
+        if (keptNames.has(kept.value)) fail(kept, 'Another import already uses the name ' + kept.value + '.');
+        keptNames.add(kept.value);
+      }
+      // The first start with SQLite copies in the records that std.storage left in the same folder.
+      if ((module === 'storage' && seen.has('sqlite') || module === 'sqlite' && seen.has('storage')) && !kept) {
+        fail(token, 'Give std.sqlite or std.storage a name to use both.', 'Name the one you are adding, as in import std.sqlite[Person] as people. One that already has saved records has to stay as it is, or it would look for them somewhere else.');
       }
       if (module === 'collection') {
         if (target !== 'browser') fail(token, 'Use import std.collection[Record] in browser code.');
@@ -761,7 +812,7 @@ const Flint = (() => {
           }
           const type = field.type.replace(/\?$/, '');
           if (!own(types, type) && type !== 'String') {
-            fail(field.token, 'A bound form field needs type String, Int, Float, or Bool.');
+            fail(field.token, 'A bound form field needs type String, Int, Long, Float, Decimal, or Bool.');
           }
         }
         const labels = model.token.value + 'Labels';
@@ -784,12 +835,25 @@ const Flint = (() => {
         return type.replace(/\bRecord\b/, record.value);
       };
       const prefix = module === 'json' ? record.value.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').toLowerCase() : '';
+      const taken = new Set([...declarations.filter(entry => !entry.library), ...choices.flatMap(choice => choice.fields)].map(entry => entry.token.value));
       for (const fn of added.functions) {
         const name = fn.token.value;
+        // These came later, so an app that already had a function or case with the name keeps its own.
+        // button calls on_click, so it gives way along with it.
+        if (yieldingNames.has(name) && [name, name === 'button' ? 'on_click' : name].some(word => taken.has(word))) continue;
+        // Two storage imports share the functions that don't belong to one kind of record.
+        const shared = sharedStorage.has(name);
+        if (shared && libraryNames.has(name)) continue;
+        // sqlite_find replaced sqlite_get, so a named import has only the newer one.
+        if (kept && name === 'sqlite_get') continue;
+        libraryNames.add(name);
+        const own = kept && !shared ? kept.value + name.slice(name.indexOf('_')) : prefix ? name.replace('record', prefix) : name;
         declarations.push({
           ...fn,
-          token: { ...token, value: prefix ? name.replace('record', prefix) : name },
-          operation: prefix ? name : undefined,
+          token: { ...token, value: own },
+          operation: own === name ? undefined : name,
+          library: true,
+          table: kept && !shared ? kept.value : undefined,
           // These spend their time waiting, so a together block starts them all before waiting for any.
           waits: name === 'wait_ms' || name.startsWith('http_'),
           params: fn.params.map(param => ({ ...param, type: specialize(param.type) })),
@@ -804,6 +868,7 @@ const Flint = (() => {
     const reserved = host && memory ? 8 : 0;
     for (const record of records) {
       const name = record.token.value;
+      if (own(types, name) || name === 'String') fail(record.token, name + ' is already a type in Flint, so pick another name.');
       if (recordTypes.has(name) || own(types, name) || name === 'String' || !record.fields.length) {
         fail(record.token, 'Use a unique record name and add at least one field.');
       }
@@ -818,6 +883,7 @@ const Flint = (() => {
     for (const { token, fields } of choices) {
       const name = token.value;
       if (!host) fail(token, 'Choices need the hosted Flint runtime.');
+      if (own(types, name) || name === 'String') fail(token, name + ' is already a type in Flint, so pick another name.');
       if (recordTypes.has(name) || choiceTypes.has(name) || own(types, name) || name === 'String' || fields.length < 2) {
         fail(token, 'Use a unique choice name and declare at least two cases.');
       }
@@ -839,6 +905,7 @@ const Flint = (() => {
       arrays.set(type, element);
     }
     function checkType(type, token) {
+      if (!host && (type === 'Long' || type === 'Decimal')) fail(token, type + ' needs the hosted Flint runtime.');
       if (host && checkProgram && type.endsWith('?')) return checkType(type.slice(0, -1), token);
       if (host && type.startsWith('Array[')) {
         checkType(type.slice(6, -1), token);
@@ -863,7 +930,7 @@ const Flint = (() => {
     function allocate(node) {
       const fields = recordTypes.get(node.item.value);
       if (!fields) fail(node.item, 'Unknown record type.');
-      if (fields.some(field => !own(types, field.type))) fail(node.item, 'Lists only store Int, Float and Bool fields.');
+      if (fields.some(field => !['Int', 'Float', 'Bool'].includes(field.type))) fail(node.item, 'Lists only store Int, Float and Bool fields.');
       const capacity = Number(node.capacity.value);
       offset ||= reserved;
       if (!/^\d+$/.test(node.capacity.value) || capacity < 1 ||
@@ -900,7 +967,7 @@ const Flint = (() => {
     function layOut(fields, first) {
       let size = first;
       const placed = fields.map(field => {
-        const width = field.type === 'Float' ? 8 : 4;
+        const width = isWide(field.type) ? 8 : 4;
         const at = Math.ceil(size / width) * width;
         size = at + width;
         return { name: field.token.value, type: field.type, offset: at };
@@ -931,7 +998,7 @@ const Flint = (() => {
     // types of each size.
     function arrayBuiltin(operation, element) {
       const size = rowSize(element);
-      const kind = size || element === 'Float' ? element : 'Int';
+      const kind = size ? element : isWide(element) ? 'Float' : 'Int';
       const name = operation + ':' + (size || kind);
       const list = { type: 'Array[' + kind + ']' };
       return builtins.find(entry => entry.name === name) ?? (operation === 'at'
@@ -972,11 +1039,33 @@ const Flint = (() => {
       } else if (operation === 'value') {
         operations[operation] = inMemory({ type: present, offset: 0 });
       } else {
-        const kind = present === 'Float' ? 'Float' : 'Int';
+        const kind = isWide(present) ? 'Float' : 'Int';
         const name = 'some:' + kind;
         operations[operation] = builtins.find(entry => entry.name === name)
           ?? addBuiltin(name, [{ type: kind }], kind + '?', { work: 'new', size: 8, tag: -1, offsets: [0] });
       }
+    }
+    // The checker asks for these when it finds text being compared, or a Float inside text.
+    function useText(name) {
+      const [params, result] = { compare: [['String', 'String'], 'Int'], float_text: [['Float'], 'String'], decimal_text: [['Decimal'], 'String'], limit: [['Int'], 'Int'] }[name];
+      const typed = params.map(type => ({ type }));
+      hosted[name] ??= name === 'compare' && layouts ? addBuiltin('flint:compare', typed, result, { work: name })
+        : addImport('flint', 'text:' + name, typed, result, { kind: name === 'decimal_text' ? 'float_text' : name });
+    }
+    // Long and Decimal arithmetic, and the versions of number functions for them, are added when used.
+    function useArithmetic(kind, op) {
+      useText('limit');
+      hosted[kind + op] ??= addBuiltin('flint:' + kind + op, [{ type: kind }, { type: kind }], kind, { work: kind + op, precise: true });
+    }
+    function useVariant(name, kind) {
+      const result = own(numberVariants[name], kind) && numberVariants[name][kind];
+      if (!result) return null;
+      const key = name + ':' + kind;
+      const rest = textFunctions[name][0].slice(1);
+      const params = [kind, ...rest].map(type => ({ type }));
+      if (hostNumbers.has(key)) return hosted[key] ??= addImport('flint', key, params, result, { kind: key.replace(':', '_') });
+      useText('limit');
+      return hosted[key] ??= addBuiltin('flint:' + key, params, result, { work: key, precise: true });
     }
     function useStart(name) {
       const signature = signatures.get(name);
@@ -998,6 +1087,18 @@ const Flint = (() => {
       declare('int_text', text('int_text', [{ type: 'Int' }], 'String'), { line: 1, column: 1 });
       hosted.concat = text('concat', [...stringParam, ...stringParam], 'String');
       if (layouts) hosted.equal = text('equal', [...stringParam, ...stringParam], 'Bool');
+      // An app's own function, record, or case with one of these names is used instead.
+      const taken = new Set([...declarations, ...records, ...choices.flatMap(choice => choice.fields)].map(entry => entry.token.value));
+      for (const [name, [params, result, work]] of Object.entries(textFunctions)) {
+        if (!called.has(name) || taken.has(name)) continue;
+        noteArrays(result);
+        params.forEach(noteArrays);
+        const typed = params.map(type => ({ type }));
+        if (precise.has(name)) useText('limit');
+        const variants = own(numberVariants, name);
+        declare(name, work ? addBuiltin('flint:' + name, typed, result, { work: name, variants, precise: precise.has(name) })
+          : addImport('flint', name, typed, result, { kind: name, variants }), { line: 1, column: 1 });
+      }
       for (const type of arrays.keys()) {
         useArray(type, 'count');
         useArray(type, 'at');
@@ -1059,12 +1160,12 @@ const Flint = (() => {
       }
       for (const fn of declarations.filter(fn => fn.external && !(fn.server && target === 'browser'))) {
         const name = fn.token.value;
-        if (layouts && seen.has('sqlite') && name === 'sqlite_bind') {
+        if (layouts && usesSqlite && name === 'sqlite_bind') {
           // Adding a parameter is a plain append, so it shares items instead of copying the list each time.
           declare(name, addBuiltin(name, fn.params, fn.result, { work: 'append' }), fn.token);
           continue;
         }
-        declare(name, addImport('host', name, fn.params, fn.result, { kind: 'external', token: fn.token, operation: fn.operation, waits: fn.waits }), fn.token);
+        declare(name, addImport('host', name, fn.params, fn.result, { kind: 'external', token: fn.token, operation: fn.operation, table: fn.table, waits: fn.waits, library: fn.library }), fn.token);
       }
     }
     functions.forEach(fn => {
@@ -1084,7 +1185,7 @@ const Flint = (() => {
       }
     }
     const checked = checkProgram?.({
-      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists, noteArrays, useArray, useOptional, useStart,
+      functions, declarations, recordTypes, choiceTypes, signatures, hosted: host, gameLists, frameLists, noteArrays, useArray, useOptional, useStart, useText, useArithmetic, useVariant, literalText,
       listDeclarations: new Map(lists.map(node => [node.token.value, { record: node.item.value, lifetime: 'game' }]))
     });
     const checkedTypes = checked?.types;
@@ -1094,7 +1195,7 @@ const Flint = (() => {
       // Apps stop when a whole number doesn't fit. Games keep the plain, faster arithmetic, and so does the
       // starter compiler, so the tests that compare its output byte for byte ask for wraps.
       const bytes = emitModule({ functions, imports, builtins, heap, signatures, hosted, frameLists, gameLists, checkedTypes, propagations: checked?.propagations, offset, checksNumbers: host && !wraps });
-      return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, layouts, formRecord: formBinding?.record, sqlite: seen.has('sqlite'), literals: hosted?.literals ?? [] };
+      return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, layouts, formRecord: formBinding?.record, sqlite: usesSqlite, literals: hosted?.literals ?? [] };
     }
     const encoder = new TextEncoder();
     const str = name => sized(encoder.encode(name));
@@ -1109,7 +1210,49 @@ const Flint = (() => {
       ...section(7, vector(exports)),
       ...section(10, vector(functions.map(fn => emitFunction(fn, signatures, gameLists, frameLists, hosted, valueType, checkedTypes))))
     ]);
-    return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, formRecord: formBinding?.record, sqlite: seen.has('sqlite'), literals: hosted?.literals ?? [] };
+    return { bytes, gameLists, recordTypes, choiceTypes, signatures, imports, arrays, formRecord: formBinding?.record, sqlite: usesSqlite, literals: hosted?.literals ?? [] };
+  }
+  // Text and number functions that every app can call. The ones marked true are written in WebAssembly.
+  // Positions and lengths count whole characters, as length does.
+  const textFunctions = {
+    split: [['String', 'String'], 'Array[String]'], join: [['Array[String]', 'String'], 'String'],
+    replace: [['String', 'String', 'String'], 'String'], find: [['String', 'String'], 'Int?'],
+    contains: [['String', 'String'], 'Bool'], starts_with: [['String', 'String'], 'Bool'], ends_with: [['String', 'String'], 'Bool'],
+    slice: [['String', 'Int', 'Int'], 'String'], upper: [['String'], 'String'], lower: [['String'], 'String'],
+    float_text: [['Float'], 'String'], fixed_text: [['Float', 'Int'], 'String'],
+    parse_int: [['String'], 'Int?'], parse_float: [['String'], 'Float?'],
+    to_float: [['Int'], 'Float', true], round: [['Float'], 'Int', true], floor: [['Float'], 'Int', true], ceiling: [['Float'], 'Int', true],
+    to_int: [['Long'], 'Int', true], to_long: [['Int'], 'Long', true], to_decimal: [['Int'], 'Decimal', true],
+    round_to: [['Decimal', 'Int'], 'Decimal'], parse_long: [['String'], 'Long?'], parse_decimal: [['String'], 'Decimal?'],
+    // A date is text such as 2026-12-31. A full time such as utc_now() also works, and counts as its day.
+    utc_today: [[], 'String'], valid_date: [['String'], 'Bool'], add_days: [['String', 'Int'], 'String?'],
+    add_months: [['String', 'Int'], 'String?'], days_between: [['String', 'String'], 'Int?'], weekday: [['String'], 'Int?']
+  };
+  // Other kinds of number these take, and what they give for each.
+  const numberVariants = {
+    to_float: { Long: 'Float', Decimal: 'Float' }, to_decimal: { Long: 'Decimal', Float: 'Decimal' },
+    round: { Decimal: 'Int' }, floor: { Decimal: 'Int' }, ceiling: { Decimal: 'Int' }, fixed_text: { Decimal: 'String' }
+  };
+  const precise = new Set(['to_int', 'to_long', 'to_decimal']);
+  const hostNumbers = new Set(['to_decimal:Float', 'fixed_text:Decimal']);
+  const yieldingNames = new Set(['date_field', 'text_area', 'select_field', 'button', 'set_value', 'on_click', 'on_change', 'form_choices', 'form_multiline', 'form_date']);
+  const sharedStorage = new Set(['new_id', 'utc_now', 'sqlite_params', 'sqlite_bind', 'sqlite_begin', 'sqlite_commit', 'sqlite_rollback']);
+  // These would need quotes in every SQL query, so a table can't have one as its name.
+  const sqlWords = new Set(`abort action add after all alter always analyze and as asc attach autoincrement before begin between by
+    cascade case cast check collate column commit conflict constraint create cross current current_date current_time
+    current_timestamp database default deferrable deferred delete desc detach distinct do drop each else end escape except
+    exclude exclusive exists explain fail filter first following for foreign from full generated glob group groups having if
+    ignore immediate in index indexed initially inner insert instead intersect into is isnull join key last left like limit
+    match materialized natural no not nothing notnull null nulls of offset on or order others outer over partition plan pragma
+    preceding primary query raise range recursive references regexp reindex release rename replace restrict returning right
+    rollback row rows savepoint select set table temp temporary then ties to transaction trigger unbounded union unique update
+    using vacuum values view virtual when where window with without`.split(/\s+/));
+  // The name becomes a table in the database, or a folder in the data folder.
+  function keptNameProblem(name) {
+    if (!/^[a-z][a-z0-9_]{0,49}$/.test(name)) return 'Records can\'t be kept under the name ' + name + '.';
+    if (sqlWords.has(name)) return name + ' means something in SQL, so it can\'t name these records.';
+    if (/^(records|(sqlite|storage|flint)(_.*)?|con|prn|aux|nul|(com|lpt)[0-9])$/.test(name)) return 'The name ' + name + ' is reserved.';
+    return '';
   }
   const serverModules = new Set(['storage', 'sqlite', 'http', 'json', 'time']);
   // The runtime and std.collection call these by name, so browser code may define them without calling them.
@@ -1135,8 +1278,9 @@ const Flint = (() => {
       const outside = new Set(tokens);
       for (const token of hidden) outside.delete(token);
       const reached = new Set();
-      // on_submit and form_submit name their handlers in strings.
-      const handlerNames = list => list.filter(token => token.kind === 'string').map(token => JSON.parse(token.value))
+      // on_submit and others name their handlers in strings. Any string counts, so this leaves out functions
+      // that take a value: one may well check a password. A click handler has to be in browser.fl instead.
+      const handlerNames = list => list.filter(token => token.kind === 'string').map(literalText)
         .filter(name => helpers.get(name)?.params.length === 0 && helpers.get(name).result === 'Bool');
       const references = list => [...calledNames(list), ...handlerNames(list)];
       const pending = [...browserEntryPoints, ...references(browserTokens), ...references([...outside])];
@@ -1172,13 +1316,13 @@ const Flint = (() => {
   }
   function withStandardLibrary(sources, tokenize = lex, makeExpressionParser, parseProgram, checkProgram, emitModule) {
     return {
-      diagnostic: fail,
+      diagnostic: fail, literalText, characterHint, unfinishedText, textHint, unfinishedValue,
       compileGame: (source, options) => compileGame(source, { ...options, library: sources, tokenize, makeExpressionParser, parseProgram, checkProgram, emitModule }),
       tokenize,
       browserInterface: (source, browserTokens) => browserInterface(source, browserTokens, tokenize, makeExpressionParser, parseProgram)
     };
   }
-  return { compile: source => compileGame(source).bytes, compileGame, browserInterface, withStandardLibrary, tokenize: lex, diagnostic: fail };
+  return { compile: source => compileGame(source).bytes, compileGame, browserInterface, withStandardLibrary, tokenize: lex, diagnostic: fail, literalText, characterHint, unfinishedText, textHint, unfinishedValue };
 })();
 
 if (typeof module !== 'undefined') module.exports = Flint;

@@ -15,6 +15,20 @@ extern fn note_type(kind: String) -> Bool
 extern fn use_array(kind: String, operation: String) -> Bool
 extern fn use_optional(kind: String, operation: String) -> Bool
 extern fn optional_item(kind: String) -> String
+// Bring in a text function that a program needs only for this.
+extern fn use_text(name: String) -> Bool
+extern fn field_names(kind: String) -> String
+// Bring in the function that does this arithmetic for Long or Decimal.
+extern fn use_arithmetic(kind: String, op: String) -> Bool
+extern fn has_variants(name: String) -> Bool
+extern fn library_function(name: String) -> Bool
+extern fn handler_name(node: Int) -> String
+extern fn page_function(name: String) -> Bool
+// Pick the version of a number function for this kind of number. The answer is its result, or "".
+extern fn choose_variant(node: Int, name: String, kind: String) -> String
+// Say what a number written in the code is, and why it can't be, or "" when it can.
+extern fn literal_as(node: Int, kind: String) -> Bool
+extern fn literal_problem(node: Int, kind: String) -> String
 extern fn signature_type(name: String) -> String
 extern fn signature_parameters(name: String) -> Int
 extern fn parameter_type(parameter: Int) -> String
@@ -48,6 +62,7 @@ extern fn use_start(name: String) -> Bool
 
 fn expect_type(node: Int, actual: String, expected: String) -> Bool {
   if actual == expected { true }
+  else if actual == "!return" { fail_type(node, "This never gives a value, because every way through it leaves early.") }
   else {
     let message = "Expected " + expected + ", got " + actual + "."
     if optional_item(actual) == expected {
@@ -60,7 +75,15 @@ fn expect_type(node: Int, actual: String, expected: String) -> Bool {
 
 fn is_optional(kind: String) -> Bool { optional_item(kind) != "" }
 
-fn numeric(kind: String) -> Bool { kind == "Int" or kind == "Float" }
+fn numeric(kind: String) -> Bool { kind == "Int" or kind == "Float" or precise(kind) }
+
+// These two are exact. A number written in the code becomes one where the type is known.
+fn precise(kind: String) -> Bool { kind == "Long" or kind == "Decimal" }
+
+fn bare_number(node: Int) -> Bool {
+  let kind = node_kind(node)
+  if kind == "negate" { bare_number(node_child(node, "value")) } else { kind == "literal" }
+}
 
 fn check_declared(node: Int, kind: String) -> Bool {
   let item = array_element(kind)
@@ -85,7 +108,7 @@ fn bind_local(scope: Int, node: Int, kind: String, record: String, mutable: Bool
   if name == "none" and hosted_types() {
     fail_type(node, "none is the missing optional value, so it can't be used as a name.")
   } else if name_bound(scope, name) {
-    fail_type(node, "Duplicate name " + name + ".")
+    fail_hint(node, "Duplicate name " + name + ".", "Something here is already called " + name + ", so pick another name.")
   } else {
     set_local(scope, name, kind, record, mutable)
   }
@@ -101,9 +124,17 @@ fn check_block(group: Int, scope: Int, wants_value: Bool, at: Int, expected: Str
   var index = 0
   while index < count {
     let statement = group_item(group, index)
-    if kind == "!return" { fail_type(statement, "Statement is unreachable after a return.") }
+    if kind == "!return" {
+      let before = node_kind(group_item(group, index - 1))
+      if before == "break" or before == "continue" or before == "return" { fail_type(statement, "Statement is unreachable after a " + before + ".") }
+      fail_type(statement, "Statement is unreachable, because every way through the one before it leaves early.")
+    }
     let last = index == count - 1
     kind = check_node(statement, scope, wants_value and last, if last { expected } else { "" })
+    let written = node_kind(statement)
+    if wants_value and last and (written == "let" or written == "var") {
+      fail_hint(statement, "Add a final expression to return a value.", "To return " + node_name(statement) + ", write its name on the next line.")
+    }
     index = index + 1
   }
   kind
@@ -129,6 +160,37 @@ fn check_args(args: Int, params: Int, scope: Int) -> Bool {
     let expected = parameter_type(group_item(params, index))
     expect_type(arg, check_node(arg, scope, true, expected), expected)
     index = index + 1
+  }
+  true
+}
+
+// A handler is named in a string, so check here that there is such a function.
+fn check_handler(node: Int, args: Int, params: Int) -> Bool {
+  if library_function(node_name(node)) {
+    var index = 0
+    var given = false
+    while index < group_size(params) {
+      if node_name(group_item(params, index)) == "value" { given = true }
+      index = index + 1
+    }
+    index = 0
+    while index < group_size(args) {
+      let arg = group_item(args, index)
+      let role = node_name(group_item(params, index))
+      let named = node_kind(arg) == "string" and (role == "handler" or (role == "failure" and handler_name(arg) != ""))
+      if named {
+        let name = handler_name(arg)
+        let takes_value = given and role == "handler"
+        let shape = if takes_value { "fn " + name + "(value: String) -> Bool { ... }" } else { "fn " + name + "() -> Bool { ... }" }
+        let wanted = signature_parameters(name)
+        if wanted < 0 { fail_hint(arg, "The page has no function called " + name + ".", "Add " + shape + " to browser.fl. If server.fl has a function with this name, move it or pick another name.") }
+        // The page calls server functions through Flint code, so it can't start one by name.
+        if page_function(name) == false { fail_hint(arg, name + " doesn't run in the page, so it can't be called from here.", "Name a function in browser.fl that calls " + name + ".") }
+        let fits = if group_size(wanted) == 1 and takes_value { parameter_type(group_item(wanted, 0)) == "String" } else { group_size(wanted) == 0 and takes_value == false }
+        if fits == false or signature_type(name) != "Bool" { fail_hint(arg, name + " can't be called from here.", "It needs to be " + shape + ".") }
+      }
+      index = index + 1
+    }
   }
   true
 }
@@ -166,17 +228,30 @@ fn check_array(node: Int, scope: Int, expected: String) -> String {
   kind
 }
 
+// This marker says that break and continue have a loop to act on.
+// A loop's own condition or list is written before its body, so there's no turn yet to leave or skip.
+fn header_scope(scope: Int) -> Int {
+  let inner = fresh_scope(scope)
+  set_local(inner, "!loop", "header", "", false)
+  inner
+}
+fn loop_scope(scope: Int) -> Int {
+  let inner = fresh_scope(scope)
+  set_local(inner, "!loop", "yes", "", false)
+  inner
+}
+
 fn check_for(node: Int, scope: Int, wants_value: Bool) -> String {
   if wants_value { fail_type(node, "A for loop does not return a value.") }
   let value = node_child(node, "value")
-  let kind = check_node(value, scope, true, "")
+  let kind = check_node(value, header_scope(scope), true, "")
   if kind == "!return" { fail_type(value, "A for loop needs a list to visit.") }
   if is_optional(kind) { fail_missing(value, kind) }
   let element = array_element(kind)
   if element == "" { fail_hint(value, "for needs a list, got " + kind + ".", "Loop over an Array value, or use while to count.") }
   use_array(kind, "count")
   use_array(kind, "at")
-  let inner = fresh_scope(scope)
+  let inner = loop_scope(scope)
   bind_local(inner, node_child(node, "item"), element, "", false)
   check_block(node_group(node, "body"), inner, false, node, "")
   ""
@@ -207,12 +282,35 @@ fn check_value_or(node: Int, args: Int, scope: Int) -> String {
   present
 }
 
+// Functions such as round take more than one kind of number.
+fn check_number_call(node: Int, args: Int, scope: Int) -> String {
+  let name = node_name(node)
+  let params = signature_parameters(name)
+  if group_size(args) != group_size(params) {
+    fail_type(node, "Expected " + int_text(group_size(params)) + " arguments for " + name + ", got " + int_text(group_size(args)) + ".")
+  }
+  let value = group_item(args, 0)
+  let kind = check_node(value, scope, true, "")
+  if is_optional(kind) { fail_missing(value, kind) }
+  let result = choose_variant(node, name, kind)
+  if result == "" { expect_type(value, kind, parameter_type(group_item(params, 0))) }
+  var index = 1
+  while index < group_size(args) {
+    let expected = parameter_type(group_item(params, index))
+    let item = group_item(args, index)
+    expect_type(item, check_node(item, scope, true, expected), expected)
+    index = index + 1
+  }
+  if result == "" { signature_type(name) } else { result }
+}
+
 fn check_call(node: Int, scope: Int, expected: String) -> String {
   let name = node_name(node)
   let args = node_group(node, "args")
   if hosted_types() and name == "some" { return check_some(node, args, scope, expected) }
   if hosted_types() and name == "value_or" { return check_value_or(node, args, scope) }
   if hosted_types() and name == "array_append" { return check_append(node, args, scope, expected) }
+  if hosted_types() and has_variants(name) { return check_number_call(node, args, scope) }
   if hosted_types() and (name == "array_count" or name == "array_at" or name == "array_get") {
     let indexed = name != "array_count"
     let arity = if indexed { 2 } else { 1 }
@@ -253,6 +351,7 @@ fn check_call(node: Int, scope: Int, expected: String) -> String {
       fail_hint(node, name + " is called inside an argument in a together block, which would need its own round trip.", "Call " + name + " before the block and pass its result in.")
     }
     check_args(args, params, scope)
+    check_handler(node, args, params)
     signature_type(name)
   }
 }
@@ -261,28 +360,51 @@ fn fail_missing(node: Int, kind: String) -> Bool {
   fail_hint(node, "This " + kind + " value may be missing, so it can't be used directly.", "Handle that with match or value_or(value, fallback).")
 }
 
-fn check_binary(node: Int, scope: Int) -> String {
+fn check_binary(node: Int, scope: Int, wanted: String) -> String {
   let left = node_child(node, "left")
   let right = node_child(node, "right")
-  let a = check_node(left, scope, true, "")
-  if is_optional(a) { fail_missing(left, a) }
-  let b = check_node(right, scope, true, "")
-  if is_optional(b) { fail_missing(right, b) }
   let op = node_name(node)
+  let sums = op == "+" or op == "-" or op == "*" or op == "/" or op == "%"
+  let outer = if sums and precise(wanted) { wanted } else { "" }
+  // In 2 * price, the type of price says what the 2 is.
+  let late = bare_number(left) and bare_number(right) == false
+  var a = if late { "" } else { check_node(left, scope, true, outer) }
+  if is_optional(a) { fail_missing(left, a) }
+  let b = check_node(right, scope, true, if precise(a) { a } else { outer })
+  if is_optional(b) { fail_missing(right, b) }
+  if late { a = check_node(left, scope, true, if precise(b) { b } else { outer }) }
   if op == "and" or op == "or" {
     expect_type(left, a, "Bool")
     expect_type(right, b, "Bool")
     "Bool"
   } else {
+    if a != b and (a == "String" or b == "String") and op == "+" and (numeric(a) or numeric(b)) {
+      fail_hint(node, "Expected " + a + ", got " + b + ".", "To put a number in text, write it as \"\#{value}\".")
+    }
+    if a != b and numeric(a) and numeric(b) and (precise(a) or precise(b)) {
+      fail_hint(node, "Expected " + a + ", got " + b + ".", "Use to_float, to_long, or to_decimal to make both the same kind of number.")
+    }
+    if a != b and numeric(a) and numeric(b) {
+      fail_hint(node, "Expected " + a + ", got " + b + ".", "Use to_float(number) to make an Int a Float, or round(number) to make a Float an Int.")
+    }
+    if array_element(a) != "" and op == "+" {
+      fail_hint(node, "+ doesn't work on lists.", "Use array_append(items, item) to add one item.")
+    }
     expect_type(node, b, a)
     let equality = op == "==" or op == "!="
     let ordered = op == "<" or op == ">" or op == "<=" or op == ">="
     if a == "String" and op == "+" { "String" }
     else if a == "String" and equality { "Bool" }
+    else if a == "String" and ordered {
+      use_text("compare")
+      "Bool"
+    }
     else {
       if numeric(a) == false and a != "Bool" {
         fail_type(node, "This operator needs numeric operands or matching scalars for equality.")
       }
+      if precise(a) and sums and (a == "Long" or op != "%") { use_arithmetic(a, op) }
+      if (a == "Float" or a == "Decimal") and op == "%" { fail_hint(node, "% needs whole numbers.", "It gives what is left over after dividing one Int by another.") }
       if a == "Bool" and equality == false { fail_type(node, "Only equality operators accept Bool.") }
       if equality or ordered { "Bool" } else { a }
     }
@@ -300,7 +422,7 @@ fn check_if(node: Int, scope: Int, wants_value: Bool, expected: String) -> Strin
   } else {
     let hint = if expected == "" and yes != "!return" { yes } else { expected }
     let no = check_block(otherwise, fresh_scope(scope), wants_value, node, hint)
-    if wants_value and yes != "!return" and no != "!return" { expect_type(node, no, yes) }
+    if wants_value and yes != "!return" and no != "!return" { expect_type(group_item(otherwise, group_size(otherwise) - 1), no, yes) }
     if yes == "!return" { no } else { yes }
   }
 }
@@ -401,10 +523,89 @@ fn check_field(node: Int, scope: Int, write: Bool) -> String {
       }
     }
   }
+  if record == "" and write and hosted_types() and record_fields(local_type(scope, name)) >= 0 {
+    fail_hint(node, "A record's fields can't change.", "Make a changed copy: " + name + " = " + name + " with { " + node_name(member) + ": value }.")
+  }
+  if record == "" and write == false and hosted_types() and local_type(scope, name) == "" and list_record(scope, name) == "" {
+    fail_type(node, "Unknown variable " + name + ".")
+  }
+  if record == "" and write == false and hosted_types() and local_type(scope, name) != "" {
+    fail_no_fields(member, local_type(scope, name))
+  }
   if record == "" { fail_type(node, "Fields can only be accessed through an each item.") }
-  let kind = field_type(record, node_name(member))
-  if kind == "" { fail_type(member, "Unknown field " + node_name(member) + ".") }
+  known_field(member, record)
+}
+
+fn known_field(member: Int, record: String) -> String {
+  let name = node_name(member)
+  let kind = field_type(record, name)
+  if kind == "" { fail_hint(member, "Unknown field " + name + ".", record + " has " + field_names(record) + ".") }
   kind
+}
+
+fn fail_no_fields(member: Int, kind: String) -> Bool {
+  if choice_cases(kind) >= 0 {
+    fail_hint(member, kind + " is a choice, so it has no fields.", "Use match to handle each case. " + choice_hint(kind))
+  } else if kind == "!return" { expect_type(member, kind, "") }
+  else { fail_type(member, kind + " has no fields.") }
+}
+
+// A field of any value, such as order.customer.name or find_order(id).total.
+fn check_access(node: Int, scope: Int) -> String {
+  let value = node_child(node, "value")
+  let kind = check_node(value, scope, true, "")
+  if is_optional(kind) { fail_missing(value, kind) }
+  if node_name(node) == "length" and kind == "String" { fail_hint(node, "String has no length field.", "Use length(value).") }
+  if node_name(node) == "length" and array_element(kind) != "" { fail_hint(node, "Array has no length field.", "Use array_count(value).") }
+  if record_fields(kind) < 0 { fail_no_fields(node, kind) }
+  known_field(node, kind)
+}
+
+fn seen_change(changes: Int, name: String, before: Int) -> Bool {
+  var index = 0
+  while index < before {
+    if node_name(group_item(changes, index)) == name { return true }
+    index = index + 1
+  }
+  false
+}
+
+fn check_with(node: Int, scope: Int) -> String {
+  let value = node_child(node, "value")
+  let kind = check_node(value, scope, true, "")
+  if hosted_types() == false { fail_type(node, "Copying a record needs the hosted Flint runtime.") }
+  if is_optional(kind) { fail_missing(value, kind) }
+  if record_fields(kind) < 0 { fail_type(node, "with makes a changed copy of a record, and this is " + kind + ".") }
+  let changes = node_group(node, "changes")
+  if group_size(changes) == 0 { fail_hint(node, "Name at least one field to change.", kind + " has " + field_names(kind) + ".") }
+  var index = 0
+  while index < group_size(changes) {
+    let change = group_item(changes, index)
+    let expected = known_field(change, kind)
+    if seen_change(changes, node_name(change), index) { fail_type(change, "Field " + node_name(change) + " is already changed here.") }
+    let item = node_child(change, "value")
+    expect_type(item, check_node(item, scope, true, expected), expected)
+    index = index + 1
+  }
+  kind
+}
+
+fn check_template(node: Int, scope: Int) -> String {
+  if hosted_types() == false { fail_type(node, "String literals need the hosted Flint runtime.") }
+  let parts = node_group(node, "parts")
+  var index = 0
+  while index < group_size(parts) {
+    let part = group_item(parts, index)
+    let kind = check_node(part, scope, true, "")
+    if is_optional(kind) { fail_missing(part, kind) }
+    if kind == "Float" or kind == "Long" { use_text("float_text") }
+    if kind == "Decimal" { use_text("decimal_text") }
+    if kind == "!return" { expect_type(part, kind, "String") }
+    if kind == "Bool" { fail_hint(part, "A Bool has no text of its own.", "Choose the words: \#{if done { \"yes\" } else { \"no\" }}.") }
+    if kind != "String" and numeric(kind) == false { fail_type(part, "Text can hold a String or a number, and this is " + kind + ".") }
+    index = index + 1
+  }
+  "String"
 }
 
 fn check_list_operation(node: Int, scope: Int, wants_value: Bool, kind: String) -> String {
@@ -421,7 +622,7 @@ fn check_list_operation(node: Int, scope: Int, wants_value: Bool, kind: String) 
   } else if kind == "each" {
     if wants_value { fail_type(node, "An each loop does not return a value.") }
     let record = lookup_list(node, scope)
-    let inner = fresh_scope(scope)
+    let inner = loop_scope(scope)
     bind_local(inner, node_child(node, "item"), "", record, false)
     activate_loop(inner, name)
     check_block(node_group(node, "body"), inner, false, node, "")
@@ -555,7 +756,7 @@ fn check_value(node: Int, scope: Int, wants_value: Bool, wanted: String) -> Stri
     if actual != "!return" { expect_type(value, actual, expected) }
     "!return"
   } else if kind == "call" { check_call(node, scope, wanted) }
-  else if kind == "binary" { check_binary(node, scope) }
+  else if kind == "binary" { check_binary(node, scope, wanted) }
   else if kind == "if" { check_if(node, scope, wants_value, wanted) }
   else if kind == "match" { check_match(node, scope, wants_value, wanted) }
   else if kind == "array" { check_array(node, scope, wanted) }
@@ -571,15 +772,26 @@ fn check_value(node: Int, scope: Int, wants_value: Bool, wanted: String) -> Stri
   } else if kind == "while" {
     if wants_value { fail_type(node, "A while loop does not return a value.") }
     let condition = node_child(node, "condition")
-    expect_type(condition, check_node(condition, scope, true, ""), "Bool")
-    check_block(node_group(node, "body"), fresh_scope(scope), false, node, "")
+    expect_type(condition, check_node(condition, header_scope(scope), true, ""), "Bool")
+    check_block(node_group(node, "body"), loop_scope(scope), false, node, "")
     ""
+  } else if kind == "break" or kind == "continue" {
+    if local_type(scope, "!loop") == "header" { fail_type(node, kind + " can't be used in a loop's own condition or list.") }
+    if local_type(scope, "!loop") == "" { fail_type(node, kind + " only works inside a loop.") }
+    "!return"
+  } else if kind == "access" { check_access(node, scope) }
+  else if kind == "with" { check_with(node, scope) }
+  else if kind == "template" { check_template(node, scope) }
+  else if kind == "not" {
+    let value = node_child(node, "value")
+    expect_type(value, check_node(value, scope, true, ""), "Bool")
+    "Bool"
   } else if kind == "assign" {
     if name_bound(scope, name) == false {
       fail_type(node, "Unknown variable " + name + ". Declare it with let or var.")
     }
     if local_mutable(scope, name) == false {
-      fail_type(node, "Cannot assign to immutable binding " + name + ".")
+      fail_hint(node, "Cannot assign to immutable binding " + name + ".", "Declare it with var instead of let if it needs to change.")
     }
     let value = check_node(node_child(node, "value"), scope, true, local_type(scope, name))
     if value != "!return" { expect_type(node, value, local_type(scope, name)) }
@@ -611,9 +823,9 @@ fn check_value(node: Int, scope: Int, wants_value: Bool, wanted: String) -> Stri
     value
   } else if kind == "negate" {
     let operand = node_child(node, "value")
-    if node_kind(operand) == "literal" and node_name(operand) == "2147483648" { "Int" }
+    if node_kind(operand) == "literal" and node_name(operand) == "2147483648" and precise(wanted) == false { "Int" }
     else {
-      let value = check_node(operand, scope, true, "")
+      let value = check_node(operand, scope, true, if precise(wanted) { wanted } else { "" })
       if numeric(value) == false { fail_type(node, "Negation needs a number.") }
       value
     }
@@ -621,8 +833,18 @@ fn check_value(node: Int, scope: Int, wants_value: Bool, wanted: String) -> Stri
     if hosted_types() == false { fail_type(node, "String literals need the hosted Flint runtime.") }
     "String"
   } else if kind == "literal" {
-    let value = literal_type(node)
-    if literal_fits(node) == false { fail_type(node, "Number is outside the range of " + value + ".") }
+    let written = literal_type(node)
+    if precise(wanted) and numeric(written) {
+      let problem = literal_problem(node, wanted)
+      if problem != "" { fail_type(node, problem) }
+      literal_as(node, wanted)
+      return wanted
+    }
+    let value = written
+    if literal_fits(node) == false {
+      if value == "Int" { fail_hint(node, "Number is outside the range of Int.", "A Long holds larger whole numbers: let name: Long = " + node_name(node) + ".") }
+      fail_type(node, "Number is outside the range of " + value + ".")
+    }
     value
   } else {
     fail_type(node, "Unknown syntax node " + kind + ".")

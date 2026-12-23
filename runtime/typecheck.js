@@ -66,6 +66,8 @@ function typeBridge(context, fail) {
       note_type(kind) { context.noteArrays(kind); return true; },
       use_array(kind, operation) { context.useArray(kind, operation); return true; },
       use_optional(kind, operation) { context.useOptional(kind, operation); return true; },
+      use_text(name) { context.useText(name); return true; },
+      field_names: kind => (recordTypes.get(kind) ?? []).map(field => field.token.value).join(', '),
       optional_item: kind => kind.endsWith('?') ? kind.slice(0, -1) : '',
       signature_type: name => signatures.get(name)?.result ?? '',
       signature_parameters: name => group(signatures.get(name)?.params),
@@ -77,6 +79,23 @@ function typeBridge(context, fail) {
           : '';
       },
       array_element: kind => kind.startsWith('Array[') && kind.endsWith(']') ? kind.slice(6, -1) : '',
+      use_arithmetic(kind, op) { context.useArithmetic(kind, op); return true; },
+      library_function: name => Boolean(signatures.get(name)?.library),
+      page_function: name => Boolean(signatures.get(name)?.body),
+      handler_name: handle => context.literalText(token(nodes[handle])),
+      has_variants: name => Boolean(signatures.get(name)?.variants),
+      choose_variant(handle, name, kind) {
+        const entry = context.useVariant(name, kind);
+        if (entry) nodes[handle].target = entry;
+        return entry?.result ?? '';
+      },
+      literal_as(handle, kind) { nodes[handle].precise = kind; return true; },
+      literal_problem(handle, kind) {
+        const { value } = token(nodes[handle]);
+        if (kind === 'Long' && value.includes('.')) return 'A Long holds only whole numbers.';
+        if (kind === 'Decimal' && /\.\d{4}\d*[1-9]/.test(value)) return 'A Decimal has at most four digits after the point.';
+        return Number(value) <= (kind === 'Long' ? 9007199254740991 : 500000000000) ? '' : 'Number is outside the range of ' + kind + '.';
+      },
       literal_type(handle) {
         const literal = token(nodes[handle]);
         return literal.kind !== 'number' ? 'Bool' : literal.value.includes('.') ? 'Float' : 'Int';

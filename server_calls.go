@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -38,8 +37,10 @@ type wasmImport struct {
 	Module, Name, Kind, Field, CaseName string
 	// Operation is the library's own name for a function that is named after a record.
 	Operation string
-	Cases     []string
-	Token     struct {
+	// Table is the name an app gave these records with import std.sqlite[Record] as name.
+	Table string
+	Cases []string
+	Token struct {
 		Line, Column int
 		Value        string
 	}
@@ -137,7 +138,7 @@ func (err boundaryError) response() rpcReply {
 }
 
 func abiType(name string) api.ValueType {
-	if name == "Float" {
+	if isWide(name) {
 		return api.ValueTypeF64
 	}
 	return api.ValueTypeI32
@@ -263,7 +264,7 @@ func (pool *requestWorkers) invoke(ctx context.Context, name string, args []json
 			}
 		}
 		// With values outside memory there is no such global, and only a number that doesn't fit stops here.
-		if text := err.Error(); strings.HasPrefix(text, "wasm error: integer overflow") ||
+		if text := err.Error(); strings.HasPrefix(text, "wasm error: integer overflow") || strings.HasPrefix(text, "wasm error: invalid conversion to integer") ||
 			(pool.program.Layouts == nil && strings.HasPrefix(text, "wasm error: unreachable")) {
 			return errOverflow
 		}
@@ -318,7 +319,7 @@ func optional(kind string) (present string, ok bool) { return strings.CutSuffix(
 // boxed says whether an optional of this type needs a box in a call. A missing value is 0, and numbers,
 // Bools, and lists can also be 0. Records, choices, and strings never are.
 func boxed(present string) bool {
-	return present == "Int" || present == "Float" || present == "Bool" || strings.HasPrefix(present, "Array[")
+	return present == "Int" || isWide(present) || present == "Bool" || strings.HasPrefix(present, "Array[")
 }
 
 func (image *serverImage) validate(kind string, value any, path string) (any, *boundaryError) {
@@ -336,6 +337,14 @@ func (image *serverImage) validate(kind string, value any, path string) (any, *b
 	case "Float":
 		if number, ok := numeric(value); ok && !math.IsInf(number, 0) && !math.IsNaN(number) {
 			return number, nil
+		}
+	case "Long":
+		if number, ok := numeric(value); ok && number == math.Trunc(number) && math.Abs(number) <= maxLong {
+			return number + 0, nil
+		}
+	case "Decimal":
+		if number, ok := numeric(value); ok && isDecimal(number) {
+			return number + 0, nil
 		}
 	case "String":
 		if _, ok := value.(string); ok {
@@ -571,7 +580,7 @@ func (walk *valueWalk) copy(kind string, value any, depth int) any {
 		}
 		walk.count(64)
 		return value
-	case "Int", "Bool":
+	case "Int", "Bool", "Long", "Decimal":
 		walk.count(64)
 		return value
 	case "String":
@@ -644,7 +653,7 @@ func (call *serverCall) fill(layout wasmLayout, address uint32, stored []uint64,
 	}
 	ok := tag < 0 || memory.WriteUint32Le(address, uint32(tag))
 	for i, field := range fields {
-		if field.Type == "Float" {
+		if isWide(field.Type) {
 			ok = memory.WriteUint64Le(address+field.Offset, stored[i]) && ok
 		} else {
 			ok = memory.WriteUint32Le(address+field.Offset, uint32(stored[i])) && ok
@@ -659,7 +668,7 @@ func (image *serverImage) itemSize(kind string) int {
 	if row := image.Layouts[kind].Row; row > 0 {
 		return row
 	}
-	if kind == "Float" {
+	if isWide(kind) {
 		return 8
 	}
 	return 4
@@ -739,12 +748,12 @@ func (walk *valueWalk) readList(element string, address uint32, depth int) []any
 func (walk *valueWalk) read(layout wasmLayout, address uint32, depth int) map[string]any {
 	memory := walk.call.module.Memory()
 	load := func(kind string, offset uint32) any {
-		if kind == "Float" {
+		if isWide(kind) {
 			raw, ok := memory.ReadUint64Le(address + offset)
 			if !ok {
 				panic("Flint read outside its memory")
 			}
-			return walk.copy(kind, api.DecodeF64(raw), depth+1)
+			return walk.copy(kind, walk.call.decode(kind, raw), depth+1)
 		}
 		raw, ok := memory.ReadUint32Le(address + offset)
 		if !ok {
@@ -782,8 +791,11 @@ func (call *serverCall) encode(kind string, value any) uint64 {
 	switch kind {
 	case "Int":
 		return api.EncodeI32(value.(int32))
-	case "Float":
+	case "Float", "Long":
 		return api.EncodeF64(value.(float64))
+	case "Decimal":
+		// Inside a call a Decimal is a count of ten thousandths.
+		return api.EncodeF64(toUnits(value.(float64)))
 	case "Bool":
 		if value.(bool) {
 			return 1
@@ -813,8 +825,10 @@ func (call *serverCall) decode(kind string, value uint64) any {
 	switch kind {
 	case "Int":
 		return api.DecodeI32(value)
-	case "Float":
+	case "Float", "Long":
 		return api.DecodeF64(value)
+	case "Decimal":
+		return api.DecodeF64(value) / decimalUnit
 	case "Bool":
 		// Only the low 32 bits hold the value. The engine can leave others in the rest.
 		return uint32(value) != 0
@@ -1004,9 +1018,7 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 		}
 		result = entries[index]
 	case "trim":
-		result = strings.TrimFunc(arg(0).(string), func(r rune) bool {
-			return (r != '\u0085' && unicode.IsSpace(r)) || r == '\ufeff'
-		})
+		result = trimText(arg(0).(string))
 	case "length":
 		result = int32(utf8.RuneCountInString(arg(0).(string)))
 	case "some", "value":
@@ -1067,7 +1079,32 @@ func (call *serverCall) host(ctx context.Context, binding wasmImport, stack []ui
 		defer budget.release()
 		return call.place(ctx, binding.Result, call.external(context.WithValue(ctx, readBudgetKey{}, budget), binding, raw))
 	default:
-		panic("Unknown Flint import " + binding.Name)
+		var budget *readBudget
+		defer func() {
+			if budget != nil {
+				budget.release()
+			}
+		}()
+		hold := func(size int) {
+			budget = &readBudget{pool: call.pool, visitor: call.visitor}
+			if err := budget.charge(int64(size)); err != nil {
+				panic(callFailure{err})
+			}
+		}
+		done, known := textWork(binding.Kind, func(i int) any {
+			value := arg(i)
+			if address, ok := value.(memoryAddress); ok {
+				return call.reveal(ctx, binding.Params[i].Type, address, storedValueDepth)
+			}
+			return value
+		}, hold)
+		if !known {
+			panic("Unknown Flint import " + binding.Name)
+		}
+		if _, ok := done.(string); !ok {
+			return call.place(ctx, binding.Result, done)
+		}
+		result = done
 	}
 	if text, ok := result.(string); ok {
 		call.handle(ctx, len(text))
@@ -1089,8 +1126,8 @@ func (call *serverCall) external(ctx context.Context, binding wasmImport, args [
 	} else if binding.Name == "new_id" || binding.Name == "utc_now" {
 		value, err = call.pool.backend.operate(ctx, binding.Name, args)
 	} else {
-		value, err = call.pool.storageIO(ctx, binding.Name, args)
-		if err == nil && binding.Name == "storage_list" {
+		value, err = call.pool.storageIO(ctx, binding.Table, binding.operation(), args)
+		if err == nil && binding.operation() == "storage_list" {
 			// The template drops old fields, but it can't see inside a value that it has as none.
 			value = call.pool.program.known(binding.Result, value)
 		}

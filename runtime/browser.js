@@ -78,7 +78,7 @@ function bindForm(parent, id, labels, caption) {
       label.className = 'device';
       const kind = type.replace('?', '');
       input.type = kind === 'String' ? 'text' : 'number';
-      if (kind === 'Float') input.step = 'any';
+      if (kind === 'Float' || kind === 'Decimal') input.step = 'any';
       label.append(labels[name], input);
     }
     form.append(label);
@@ -107,7 +107,14 @@ function bindForm(parent, id, labels, caption) {
       const blank = input.value.trim() === '' && !input.validity.badInput;
       if (kind !== type && blank) values.push([name, null]);
       else if (type === 'Bool') values.push([name, input.checked]);
-      else if (kind === 'String') values.push([name, input.value]);
+      else if (kind === 'String') {
+        // A date that is only partly filled in also reads as blank.
+        if (input.validity.badInput) {
+          boundFieldError(binding, name, 'Enter a complete date.');
+          return;
+        }
+        values.push([name, input.value]);
+      }
       else {
         const number = input.valueAsNumber;
         if (kind === 'Int' && (!Number.isInteger(number) || number < -2147483648 || number > 2147483647)) {
@@ -116,6 +123,14 @@ function bindForm(parent, id, labels, caption) {
         }
         if (!Number.isFinite(number)) {
           boundFieldError(binding, name, 'Enter a number.');
+          return;
+        }
+        if (kind === 'Long' && !Number.isSafeInteger(number)) {
+          boundFieldError(binding, name, Number.isInteger(number) ? 'Enter a smaller whole number.' : 'Enter a whole number.');
+          return;
+        }
+        if (kind === 'Decimal' && !FlintHosted.isDecimal(number)) {
+          boundFieldError(binding, name, Math.abs(number) > 500_000_000_000 ? 'Enter a number up to 500 billion.' : 'Enter a number with at most four digits after the point.');
           return;
         }
         values.push([name, number]);
@@ -136,7 +151,62 @@ function bindForm(parent, id, labels, caption) {
   return true;
 }
 
+// Put another kind of control in place of a text field, and keep what it holds.
+function replaceField(id, field, tag, prepare) {
+  const binding = boundForms.get(id);
+  const entry = binding?.fields.get(field);
+  if (!entry) return false;
+  if (entry.type.replace('?', '') !== 'String') throw new Error(field + ' needs to be a String field for this control.');
+  const input = document.createElement(tag);
+  input.name = entry.input.name;
+  input.setAttribute('aria-describedby', binding.status.id);
+  prepare(input, entry);
+  if (entry.input.value) showValue(input, entry.input.value);
+  entry.input.replaceWith(input);
+  entry.input = input;
+  return true;
+}
+
+function addOption(select, value, label = value) {
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = label;
+  select.append(option);
+}
+
+// A saved value that is no longer one of the choices is added, so saving the form again keeps it.
+function showValue(input, value) {
+  if (input.tagName === 'SELECT' && ![...input.options].some(option => option.value === value)) addOption(input, value);
+  // A date control shows nothing when it's given a time as well.
+  input.value = input.type === 'date' && /^\d{4}-\d\d-\d\dT/.test(value) ? value.slice(0, 10) : value;
+}
+
 const dom = {
+  form_choices: (id, field, choices) => replaceField(id, field, 'select', (input, { type }) => {
+    if (type.endsWith('?')) addOption(input, '', 'None');
+    for (const choice of choices) addOption(input, choice);
+  }),
+  form_multiline: (id, field) => replaceField(id, field, 'textarea', input => { input.rows = 5; }),
+  form_date: (id, field) => replaceField(id, field, 'input', input => { input.type = 'date'; }),
+  set_value: (id, value) => change(id, target => showValue(target, value)),
+  on_click(id, handler, value, failure) {
+    return change(id, target => target.addEventListener('click', async event => {
+      event.preventDefault();
+      // A second click while the first one is still working would do it twice.
+      if (target.dataset.busy) return;
+      target.dataset.busy = 'true';
+      target.setAttribute('aria-busy', 'true');
+      try {
+        await dispatch(handler, failure, value);
+      } finally {
+        delete target.dataset.busy;
+        target.removeAttribute('aria-busy');
+      }
+    }));
+  },
+  on_change(id, handler, failure) {
+    return change(id, target => target.addEventListener('change', () => void dispatch(handler, failure)));
+  },
   bind_form: bindForm,
   form_ready(id) {
     const binding = boundForms.get(id);
@@ -155,7 +225,7 @@ const dom = {
     if (!binding) return false;
     for (const [name, { input, type }] of binding.fields) {
       if (type === 'Bool') input.checked = record[name];
-      else input.value = String(record[name] ?? '');
+      else showValue(input, String(record[name] ?? ''));
       input.removeAttribute('aria-invalid');
     }
     return true;

@@ -4,3 +4,7 @@ extern fn form_ready(id: String) -> Bool
 extern fn form_message(id: String, message: String) -> Bool
 extern fn form_error(id: String, field: String, message: String) -> Bool
 extern fn form_fill(id: String, input: Record) -> Bool
+// These change the control for a String field. Call them after bind_form and before form_fill.
+extern fn form_choices(id: String, field: String, choices: Array[String]) -> Bool
+extern fn form_multiline(id: String, field: String) -> Bool
+extern fn form_date(id: String, field: String) -> Bool

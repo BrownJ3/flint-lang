@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -104,7 +105,7 @@ func run(args []string) error {
 	return serve(filepath.Join(args[1], "data"), func(builder *appBuilder) (http.Handler, func(), string, error) {
 		if args[0] == "dev" {
 			dev := startDevelopment(args[1], builder)
-			return dev, dev.close, "Flint is watching server.fl and browser.fl at", nil
+			return dev, dev.close, "Flint is watching server.fl, browser.fl, and style.css at", nil
 		}
 		app, err := builder.build(readAppSources(args[1]))
 		if err != nil {
@@ -192,6 +193,7 @@ func mustEmbed(path string) []byte {
 
 type appSources struct {
 	server, browser string
+	style           string // the app's own style.css, which it may leave out
 	readError       string
 	missingFile     string
 	memory          bool // values in memory on both sides
@@ -211,7 +213,11 @@ func readAppSources(dir string) appSources {
 	// The server keeps values in memory unless FLINT_VALUES=outside. FLINT_VALUES=memory tries the
 	// unfinished browser side too. See docs/plans/values-in-memory.md.
 	values := os.Getenv("FLINT_VALUES")
-	return appSources{server: string(server), browser: string(browser), memory: values == "memory", serverMemory: values != "outside"}
+	style, err := os.ReadFile(filepath.Join(dir, "style.css"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return appSources{readError: err.Error(), missingFile: "style.css"}
+	}
+	return appSources{server: string(server), browser: string(browser), style: string(style), memory: values == "memory", serverMemory: values != "outside"}
 }
 
 type appBuilder struct {
@@ -236,12 +242,26 @@ func (builder *appBuilder) build(sources appSources) (*runtimeServer, error) {
 // start opens the storage a compiled app needs and gets it ready for requests.
 func (builder *appBuilder) start(app *runtimeServer) (err error) {
 	backend := &storage{directory: builder.directory}
+	tables, folders, err := keptRecords(app.image)
+	if err != nil {
+		return err
+	}
+	for _, folder := range folders {
+		if err := os.MkdirAll(filepath.Join(builder.directory, folder), 0755); err != nil {
+			return err
+		}
+	}
 	if app.sqlite {
 		if builder.db == nil {
-			builder.db, err = openSQLiteRuntime(builder.directory, builder.count)
-			if err != nil {
-				return err
-			}
+			builder.db, err = openSQLiteRuntime(builder.directory, builder.count, tables...)
+		} else {
+			err = builder.db.addTables(tables)
+		}
+		if err == nil && slices.Contains(tables, defaultTable) {
+			err = builder.db.takeLoose(builder.directory, folders)
+		}
+		if err != nil {
+			return err
 		}
 		backend.db = builder.db
 	}
@@ -303,6 +323,11 @@ func prepareSources(vm *engine, sources appSources) (*runtimeServer, error) {
 	if sources.memory {
 		shell = bytes.Replace(shell, []byte(`<div id="app"`), []byte(`<div id="app" data-flint-values="memory"`), 1)
 	}
+	if sources.style != "" {
+		// It comes after Flint's own styles, so its rules win.
+		const link = `<link rel="stylesheet" href="/_flint/style.css">`
+		shell = bytes.Replace(shell, []byte(link), []byte(link+"\n"+`<link rel="stylesheet" href="/style.css">`), 1)
+	}
 	assets := map[string]asset{
 		"/":                         {shell, "text/html"},
 		"/server.fl":                {[]byte(linked.Shared), "text/plain"},
@@ -322,6 +347,9 @@ func prepareSources(vm *engine, sources appSources) (*runtimeServer, error) {
 		"/_flint/std/collection.fl": {mustEmbed("std/collection.fl"), "text/plain"},
 		"/_flint/std/form.fl":       {mustEmbed("std/form.fl"), "text/plain"},
 		"/_flint/std/browser.fl":    {mustEmbed("std/browser.fl"), "text/plain"},
+	}
+	if sources.style != "" {
+		assets["/style.css"] = asset{[]byte(sources.style), "text/css"}
 	}
 	for _, view := range []struct {
 		url, title, description, file, raw, source string

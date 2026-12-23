@@ -153,7 +153,7 @@ function sourceSections(source) {
   const sections = lines.map(() => []);
   const offsets = lines.map(() => 0);
   const keywords = new Set(['import', 'fn', 'def', 'extern', 'server', 'type', 'choice', 'match',
-    'if', 'else', 'end', 'while', 'for', 'return', 'let', 'var', 'and', 'or', 'game', 'do', 'each_frame']);
+    'if', 'else', 'end', 'while', 'for', 'return', 'let', 'var', 'and', 'or', 'not', 'break', 'continue', 'together', 'game', 'do', 'each_frame']);
   function gap(line, end) {
     const text = lines[line].slice(offsets[line], end);
     const comment = text.search(/#|\/\//);
@@ -172,7 +172,7 @@ function sourceSections(source) {
     if (keywords.has(token.kind)) tone = 'keyword';
     else if (token.kind === '?') tone = 'keyword';
     else if (token.kind === 'number' || token.kind === 'true' || token.kind === 'false') tone = 'value';
-    else if (token.kind === 'string') tone = 'string';
+    else if (token.kind === 'string' || token.kind.startsWith('text_')) tone = 'string';
     else if (token.kind === 'name' && /^[A-Z]/.test(token.value)) tone = 'type';
     sections[line].push({ text: token.value, tone });
     offsets[line] = first + token.value.length;

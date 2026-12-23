@@ -20,7 +20,7 @@ fn word_code(code: Int) -> Bool { letter(code) or digit(code) }
 fn keyword(word: String) -> Bool {
   let declarations = word == "import" or word == "fn" or word == "def" or word == "type" or word == "extern" or word == "server" or word == "let" or word == "var"
   let flow = word == "if" or word == "else" or word == "end" or word == "while" or word == "for" or word == "do" or word == "return"
-  let logic = word == "true" or word == "false" or word == "and" or word == "or"
+  let logic = word == "true" or word == "false" or word == "and" or word == "or" or word == "not" or word == "break" or word == "continue"
   declarations or flow or logic or word == "game" or word == "each_frame" or word == "choice" or word == "match" or word == "together"
 }
 
@@ -36,20 +36,25 @@ fn escape_end(line: Int, offset: Int) -> Int {
     while next < limit and hex_digit(source_code(line, next)) { next = next + 1 }
     if next == limit { next } else { -1 }
   } else {
-    let punctuation = code == 34 or code == 92 or code == 47
+    let punctuation = code == 34 or code == 92 or code == 47 or code == 35
     let control = code == 98 or code == 102 or code == 110 or code == 114 or code == 116
     if punctuation or control { offset + 1 } else { -1 }
   }
 }
 
-fn string_end(line: Int, first: Int) -> Int {
-  var next = first + 1
-  var result = first
+// Text runs to its closing quote, or to a value written inside it as #{value}. The result is just past
+// either one, or -1 when the line ends first.
+fn text_end(line: Int, first: Int) -> Int {
+  var next = first
+  var result = -1
   var scanning = true
   while scanning {
     let code = source_code(line, next)
     if code == 34 {
       result = next + 1
+      scanning = false
+    } else if code == 35 and source_code(line, next + 1) == 123 {
+      result = next + 2
       scanning = false
     } else if code < 32 {
       scanning = false
@@ -74,32 +79,65 @@ fn number_end(line: Int, first: Int) -> Int {
 }
 
 fn paired_symbol(first: Int, second: Int) -> Bool {
-  let equality_suffix = second == 61 and (first == 61 or first == 33 or first == 60 or first == 62)
+  let changes = first == 37 or first == 42 or first == 43 or first == 45 or first == 47
+  let equality_suffix = second == 61 and (first == 61 or first == 33 or first == 60 or first == 62 or changes)
   (first == 45 and second == 62) or equality_suffix
 }
 
 fn single_symbol(code: Int) -> Bool {
   let ranges = between(code, 40, 47) or between(code, 60, 63) or between(code, 123, 125)
-  ranges or code == 58 or code == 91 or code == 93
+  ranges or code == 37 or code == 58 or code == 91 or code == 93
 }
 
 fn starts_comment(code: Int, next: Int) -> Bool {
   code == 35 or (code == 47 and next == 47)
 }
 
-fn scan_line(line: Int) -> Bool {
-  var offset = 0
+fn unfinished_text(line: Int, first: Int) -> Int {
+  emit_token("unfinished_text", line, first, first + 1)
+  source_line_length(line)
+}
+
+// Read text and the values inside it. Each piece of text is a token, with the value's own tokens between.
+fn scan_text(line: Int, first: Int) -> Int {
+  var next = text_end(line, first + 1)
+  if next < 0 { return unfinished_text(line, first) }
+  if source_code(line, next - 1) == 34 {
+    emit_token("string", line, first, next)
+    return next
+  }
+  emit_token("text_open", line, first, next)
+  var inside = true
+  while inside {
+    let close = scan_code(line, next, true)
+    if source_code(line, close) != 125 {
+      emit_token("unfinished_value", line, close, close)
+      return close
+    }
+    next = text_end(line, close + 1)
+    if next < 0 { return unfinished_text(line, close) }
+    inside = source_code(line, next - 1) != 34
+    emit_token(if inside { "text_next" } else { "text_close" }, line, close, next)
+  }
+  next
+}
+
+// Read to the end of the line, or to the brace that ends a value inside text.
+fn scan_code(line: Int, start: Int, in_text: Bool) -> Int {
+  var offset = start
+  var braces = 0
   let length = source_line_length(line)
   while offset < length {
     let first = offset
     let code = source_code(line, first)
     let next = source_code(line, first + 1)
+    if in_text and code == 125 and braces == 0 { return first }
+    if code == 123 { braces = braces + 1 }
+    if code == 125 { braces = braces - 1 }
     if code == 32 or code == 9 { offset = first + 1 }
     else if starts_comment(code, next) { offset = length }
-    else if code == 34 {
-      offset = string_end(line, first)
-      if offset != first { emit_token("string", line, first, offset) }
-    } else if digit(code) {
+    else if code == 34 { offset = scan_text(line, first) }
+    else if digit(code) {
       offset = number_end(line, first)
       emit_token("number", line, first, offset)
     } else if letter(code) {
@@ -120,6 +158,11 @@ fn scan_line(line: Int) -> Bool {
       offset = length
     }
   }
+  length
+}
+
+fn scan_line(line: Int) -> Bool {
+  let length = scan_code(line, 0, false)
   emit_token("newline", line, length, length)
 }
 

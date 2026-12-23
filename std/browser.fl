@@ -12,6 +12,11 @@ extern fn disable(id: String, value: Bool) -> Bool
 extern fn move_first(parent: String, child: String) -> Bool
 extern fn on_submit(id: String, handler: String, failure: String) -> Bool
 extern fn local_date(iso: String) -> String
+extern fn set_value(id: String, value: String) -> Bool
+// handler is the name of a function that takes the value: fn remove_note(id: String) -> Bool.
+extern fn on_click(id: String, handler: String, value: String, failure: String) -> Bool
+// handler is the name of a function without parameters, called after someone changes the control.
+extern fn on_change(id: String, handler: String, failure: String) -> Bool
 
 // Form controls with their labels, accessible status, and submit wiring.
 fn form(parent: String, id: String) -> String {
@@ -36,6 +41,42 @@ fn text_field(parent: String, id: String, caption: String) -> String {
 
 fn number_field(parent: String, id: String, caption: String) -> String {
   form_field(parent, id, caption, "number")
+}
+
+fn date_field(parent: String, id: String, caption: String) -> String {
+  form_field(parent, id, caption, "date")
+}
+
+fn text_area(parent: String, id: String, caption: String) -> String {
+  let label = element(parent, "label", "", caption)
+  attribute(label, "class", "device")
+  let input = element(label, "textarea", id, "")
+  attribute(input, "name", id)
+  attribute(input, "rows", "5")
+  attribute(input, "aria-describedby", "status")
+  input
+}
+
+fn select_field(parent: String, id: String, caption: String, choices: Array[String]) -> String {
+  let label = element(parent, "label", "", caption)
+  attribute(label, "class", "device")
+  let input = element(label, "select", id, "")
+  attribute(input, "name", id)
+  attribute(input, "aria-describedby", "status")
+  var index = 0
+  while index < array_count(choices) {
+    let option = element(input, "option", "", array_at(choices, index))
+    attribute(option, "value", array_at(choices, index))
+    index = index + 1
+  }
+  input
+}
+
+fn button(parent: String, caption: String, handler: String, value: String, failure: String) -> String {
+  let control = element(parent, "button", "", caption)
+  attribute(control, "type", "button")
+  on_click(control, handler, value, failure)
+  control
 }
 
 fn checkbox_field(parent: String, id: String, caption: String) -> String {

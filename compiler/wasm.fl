@@ -30,6 +30,7 @@ type Builtin {
   work: String
   size: Int
   tag: Int
+  precise: Bool
 }
 
 type Variant {
@@ -80,6 +81,7 @@ extern fn slot_lookup(scope: Int, name: String) -> Slot
 extern fn slot_bind(scope: Int, name: String, index: Int, list: Int) -> Bool
 extern fn allocate_slot(kind: String) -> Int
 extern fn maker_slots(index: Int) -> Int
+extern fn sum_slot(name: String, kind: String) -> Int
 extern fn turn_slot() -> Int
 extern fn has_turns() -> Bool
 extern fn slot_types() -> Array[String]
@@ -120,6 +122,15 @@ extern fn checked_parts(node: Int) -> Bool
 extern fn safe_step(node: Int) -> Bool
 extern fn literal_float(node: Int) -> Float
 extern fn emitter_error(message: String) -> Bool
+extern fn empty_text(node: Int) -> Bool
+// The version of a number function that the checker chose for this call, or -1.
+extern fn chosen_function(node: Int) -> Int
+// Leaving a loop has to say how many blocks to leave, so the host counts the ones that are open.
+extern fn nest(change: Int) -> Bool
+extern fn enter_loop() -> Bool
+extern fn exit_loop() -> Bool
+extern fn open_blocks() -> Int
+extern fn continues(node: Int) -> Bool
 
 fn unsigned(out: Int, value: Int) -> Bool {
   var rest = value
@@ -159,7 +170,12 @@ fn section(out: Int, id: Int, payload: Int) -> Bool {
 }
 
 fn text(out: Int, name: String) -> Bool { sized(out, utf8(name)) }
-fn wasm_type(kind: String) -> Int { if kind == "Float" { 124 } else if kind == "!wide" { 126 } else { 127 } }
+// Long and Decimal are held as whole numbers in a Float, which is exact this far. A Decimal counts ten
+// thousandths, so 1.5 is 15000.
+fn precise(kind: String) -> Bool { kind == "Long" or kind == "Decimal" }
+fn is_double(kind: String) -> Bool { kind == "Float" or precise(kind) }
+
+fn wasm_type(kind: String) -> Int { if is_double(kind) { 124 } else if kind == "!wide" { 126 } else { 127 } }
 fn block_type(kind: String, wants_value: Bool) -> Int { if wants_value and kind != "!return" { wasm_type(kind) } else { 64 } }
 
 fn indexed(out: Int, opcode: Int, index: Int) -> Bool {
@@ -188,7 +204,7 @@ fn write_global(out: Int, index: Int) -> Bool { indexed(out, 36, index) }
 // Load or store a value at a fixed distance from the address on the stack.
 fn at_offset(out: Int, opcode: Int, kind: String, offset: Int) -> Bool {
   byte(out, opcode)
-  byte(out, if kind == "Float" { 3 } else { 2 })
+  byte(out, if is_double(kind) { 3 } else { 2 })
   unsigned(out, offset)
 }
 
@@ -198,7 +214,7 @@ fn read_value(out: Int, access: Access) -> Bool {
     if plan.work == "new" { make(out, access.index) } else { call(out, access.index) }
   }
   else if access.index == -2 { true }
-  else { at_offset(out, if access.kind == "Float" { 43 } else { 40 }, access.kind, access.offset) }
+  else { at_offset(out, if is_double(access.kind) { 43 } else { 40 }, access.kind, access.offset) }
 }
 
 fn begin_if(out: Int, kind: String, wants_value: Bool) -> Bool {
@@ -366,8 +382,30 @@ fn emit_while(out: Int, node: Int, scope: Int) -> Bool {
   emit_node(turn, child(node, "condition"), scope, true)
   byte(turn, 69)
   leave_loop(turn)
-  emit_block(turn, group(node, "body"), scope_child(scope), false)
+  emit_turn_body(turn, node, scope_child(scope))
   finish_loop(out, turn, mark)
+}
+
+// continue leaves a block around the body, so the work that ends every turn still runs.
+fn emit_turn_body(out: Int, node: Int, scope: Int) -> Bool {
+  enter_loop()
+  let skips = continues(node)
+  if skips {
+    byte(out, 2)
+    byte(out, 64)
+    nest(1)
+  }
+  emit_block(out, group(node, "body"), scope, false)
+  if skips {
+    byte(out, 11)
+    nest(-1)
+  }
+  exit_loop()
+}
+
+fn emit_exit(out: Int, node: Int) -> Bool {
+  if node_kind(node) == "continue" { indexed(out, 12, open_blocks() - 1) }
+  else { indexed(out, 12, open_blocks() + if check_index() >= 0 { 2 } else { 1 }) }
 }
 
 fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
@@ -382,7 +420,7 @@ fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
   emit_count(out, list)
   byte(out, 78)
   leave_loop(out)
-  emit_block(out, group(node, "body"), inside, false)
+  emit_turn_body(out, node, inside)
   increment_slot(out, slot)
   end_turns(out)
 }
@@ -391,7 +429,7 @@ fn emit_each(out: Int, node: Int, scope: Int) -> Bool {
 // and how many fit, so lists built by appending can share them.
 fn item_size(kind: String) -> Int {
   let row = row_size(kind)
-  if row > 0 { row } else if kind == "Float" { 8 } else { 4 }
+  if row > 0 { row } else if is_double(kind) { 8 } else { 4 }
 }
 
 // Turn the items and a position on the stack into the place 8 bytes before that item.
@@ -405,7 +443,7 @@ fn load_item(out: Int, kind: String) -> Bool {
   item_address(out, kind)
   // A small record is in the list itself, so its place is its address.
   if row_size(kind) > 0 { add_const(out, 8) }
-  else { at_offset(out, if kind == "Float" { 43 } else { 40 }, kind, 8) }
+  else { at_offset(out, if is_double(kind) { 43 } else { 40 }, kind, 8) }
 }
 
 fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
@@ -447,7 +485,7 @@ fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
   leave_loop(turn)
   if direct {
     get(turn, cursor)
-    if row_size(array_item(kind)) == 0 { at_offset(turn, if array_item(kind) == "Float" { 43 } else { 40 }, array_item(kind), 0) }
+    if row_size(array_item(kind)) == 0 { at_offset(turn, if is_double(array_item(kind)) { 43 } else { 40 }, array_item(kind), 0) }
   } else {
     get(turn, items)
     get(turn, cursor)
@@ -456,7 +494,7 @@ fn emit_for(out: Int, node: Int, scope: Int) -> Bool {
   put(turn, element)
   let inside = scope_child(scope)
   slot_bind(inside, node_name(child(node, "item")), element, -1)
-  emit_block(turn, group(node, "body"), inside, false)
+  emit_turn_body(turn, node, inside)
   if direct {
     get(turn, cursor)
     add_const(turn, item_size(array_item(kind)))
@@ -487,7 +525,7 @@ fn emit_address(out: Int, column: Column, slot: Int) -> Bool {
 }
 
 fn emit_store(out: Int, column: Column) -> Bool {
-  if column.kind == "Float" {
+  if is_double(column.kind) {
     byte(out, 182)
     load_or_store(out, 56)
   } else { load_or_store(out, 54) }
@@ -505,7 +543,7 @@ fn emit_field(out: Int, node: Int, scope: Int) -> Bool {
   } else {
     let column = column_by_name(slot.list, name)
     emit_address(out, column, slot.index)
-    if column.kind == "Float" {
+    if is_double(column.kind) {
       load_or_store(out, 42)
       byte(out, 187)
     } else { load_or_store(out, 40) }
@@ -513,6 +551,7 @@ fn emit_field(out: Int, node: Int, scope: Int) -> Bool {
 }
 
 extern fn slot_kind(scope: Int, name: String) -> String
+extern fn param_name(index: Int, param: Int) -> String
 
 fn emit_write(out: Int, node: Int, scope: Int) -> Bool {
   let slot = slot_lookup(scope, node_name(node))
@@ -531,6 +570,7 @@ fn emit_push(out: Int, node: Int, scope: Int) -> Bool {
   int_const(out, list_capacity(list))
   byte(out, 72)
   begin_if(out, "Bool", true)
+  nest(1)
   let args = group(node, "args")
   var index = 0
   while index < count(args) {
@@ -549,6 +589,7 @@ fn emit_push(out: Int, node: Int, scope: Int) -> Bool {
   byte(out, 5)
   int_const(out, 0)
   byte(out, 11)
+  nest(-1)
 }
 
 fn binary_opcode(op: String, decimal: Bool) -> Int {
@@ -561,6 +602,7 @@ fn binary_opcode(op: String, decimal: Bool) -> Int {
   else if op == "+" { if decimal { 160 } else { 106 } }
   else if op == "-" { if decimal { 161 } else { 107 } }
   else if op == "*" { if decimal { 162 } else { 108 } }
+  else if op == "%" { 111 }
   else { if decimal { 163 } else { 109 } }
 }
 
@@ -578,8 +620,8 @@ fn emit_overflow(out: Int) -> Bool {
 // Add or take away a number written in the code, as most loops do. The result fits when it moved the
 // right way.
 fn emit_step(out: Int, op: String, amount: Int) -> Bool {
-  let before = allocate_slot("Int")
-  let after = allocate_slot("Int")
+  let before = sum_slot("before", "Int")
+  let after = sum_slot("result", "Int")
   put(out, before)
   get(out, before)
   int_const(out, amount)
@@ -618,8 +660,8 @@ fn emit_wide(out: Int, node: Int, scope: Int) -> Bool {
 
 // Turn the 64-bit number on the stack into an Int.
 fn emit_narrow(out: Int) -> Bool {
-  let whole = allocate_slot("!wide")
-  let result = allocate_slot("Int")
+  let whole = sum_slot("whole", "!wide")
+  let result = sum_slot("result", "Int")
   put(out, whole)
   get(out, whole)
   byte(out, 167)
@@ -652,7 +694,9 @@ fn emit_binary(out: Int, node: Int, scope: Int) -> Bool {
   emit_node(out, left, scope, true)
   if op == "and" {
     begin_if(out, "Bool", true)
+    nest(1)
     emit_node(out, right, scope, true)
+    nest(-1)
     byte(out, 5)
     int_const(out, 0)
     byte(out, 11)
@@ -660,18 +704,27 @@ fn emit_binary(out: Int, node: Int, scope: Int) -> Bool {
     begin_if(out, "Bool", true)
     int_const(out, 1)
     byte(out, 5)
+    nest(1)
     emit_node(out, right, scope, true)
+    nest(-1)
     byte(out, 11)
   } else {
     let kind = node_type(left)
     emit_node(out, right, scope, true)
+    if precise(kind) and node_type(node) != "Bool" { return call(out, intrinsic_index(kind + op)) }
     if kind == "String" and op == "+" { call(out, intrinsic_index("concat")) }
+    else if kind == "String" and op != "==" and op != "!=" {
+      // The function gives -1, 0, or 1, which goes before, with, or after 0 as the texts do.
+      call(out, intrinsic_index("compare"))
+      int_const(out, 0)
+      byte(out, binary_opcode(op, false))
+    }
     else if kind == "String" and in_memory() {
       call(out, intrinsic_index("equal"))
       if op == "!=" { byte(out, 69) }
       true
     }
-    else { byte(out, binary_opcode(op, kind == "Float")) }
+    else { byte(out, binary_opcode(op, is_double(kind))) }
   }
 }
 
@@ -734,6 +787,7 @@ fn emit_call(out: Int, node: Int, scope: Int) -> Bool {
     emit_node(out, item(args, index), scope, true)
     index = index + 1
   }
+  if chosen_function(node) >= 0 { return call(out, chosen_function(node)) }
   let name = node_name(node)
   if array_item(first) != "" and (name == "array_count" or name == "array_at") {
     read_value(out, array_access(name, first))
@@ -789,12 +843,14 @@ fn make(out: Int, index: Int) -> Bool {
 fn emit_if(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   emit_node(out, child(node, "condition"), scope, true)
   begin_if(out, node_type(node), wants_value)
+  nest(1)
   emit_block(out, group(node, "yes"), scope_child(scope), wants_value)
   let alternate = group(node, "no")
   if alternate >= 0 {
     byte(out, 5)
     emit_block(out, alternate, scope_child(scope), wants_value)
   }
+  nest(-1)
   byte(out, 11)
   if node_type(node) == "!return" { byte(out, 0) }
   true
@@ -821,9 +877,11 @@ fn emit_optional_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bo
   get(out, value)
   read_value(out, access)
   put(out, payload)
+  nest(1)
   emit_block(out, group(present, "body"), inside, wants_value)
   byte(out, 5)
   emit_block(out, group(missing, "body"), scope_child(scope), wants_value)
+  nest(-1)
   byte(out, 11)
   if node_type(node) == "!return" { byte(out, 0) }
   true
@@ -908,6 +966,7 @@ fn emit_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
       int_const(out, variant.ordinal)
       byte(out, 70)
       begin_if(out, node_type(node), wants_value)
+      nest(1)
     }
     get(out, tag_slot)
     read_value(out, variant.payload)
@@ -919,6 +978,7 @@ fn emit_match(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   index = 1
   while index < size {
     byte(out, 11)
+    nest(-1)
     index = index + 1
   }
   if node_type(node) == "!return" { byte(out, 0) }
@@ -950,7 +1010,17 @@ fn emit_assign(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
 fn emit_negate(out: Int, node: Int, scope: Int) -> Bool {
   let value = child(node, "value")
   if node_kind(value) == "literal" and node_name(value) == "2147483648" {
-    int_const(out, -2147483648)
+    if precise(node_type(node)) {
+      // This literal is a Long or Decimal, so it is written as one.
+      float_const(out, 0.0)
+      emit_node(out, value, scope, true)
+      byte(out, 161)
+    } else { int_const(out, -2147483648) }
+  } else if precise(node_type(value)) {
+    // Taking it from 0 never makes a negative zero.
+    float_const(out, 0.0)
+    emit_node(out, value, scope, true)
+    byte(out, 161)
   } else if node_type(value) == "Float" {
     emit_node(out, value, scope, true)
     byte(out, 154)
@@ -987,6 +1057,58 @@ fn emit_propagation(out: Int, node: Int, scope: Int) -> Bool {
   byte(out, 11)
 }
 
+// Work out the new values in the order they are written, then make the record again with them.
+fn emit_with(out: Int, node: Int, scope: Int) -> Bool {
+  let kind = node_type(node)
+  let source = allocate_slot(kind)
+  emit_node(out, child(node, "value"), scope, true)
+  put(out, source)
+  let changes = group(node, "changes")
+  var index = 0
+  while index < count(changes) {
+    let value = child(item(changes, index), "value")
+    emit_node(out, value, scope, true)
+    let slot = allocate_slot(node_type(value))
+    put(out, slot)
+    slot_bind(scope, "!with " + int_text(node) + " " + node_name(item(changes, index)), slot, -1)
+    index = index + 1
+  }
+  let target = function_index(kind)
+  let info = function_info(target)
+  index = 0
+  while index < array_count(info.params) {
+    let name = param_name(target, index)
+    let changed = slot_lookup(scope, "!with " + int_text(node) + " " + name)
+    if changed.index >= 0 { get(out, changed.index) }
+    else {
+      get(out, source)
+      read_value(out, field_access(kind, name))
+    }
+    index = index + 1
+  }
+  let plan = builtin_info(target)
+  if plan.work == "new" { make(out, target) } else { call(out, target) }
+}
+
+fn emit_template(out: Int, node: Int, scope: Int) -> Bool {
+  let parts = group(node, "parts")
+  var started = false
+  var index = 0
+  while index < count(parts) {
+    let part = item(parts, index)
+    if node_kind(part) != "string" or empty_text(part) == false {
+      emit_node(out, part, scope, true)
+      if node_type(part) == "Int" { call(out, function_index("int_text")) }
+      if node_type(part) == "Float" or node_type(part) == "Long" { call(out, intrinsic_index("float_text")) }
+      if node_type(part) == "Decimal" { call(out, intrinsic_index("decimal_text")) }
+      if started { call(out, intrinsic_index("concat")) }
+      started = true
+    }
+    index = index + 1
+  }
+  true
+}
+
 fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
   let kind = node_kind(node)
   if kind == "string" {
@@ -996,7 +1118,7 @@ fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
       call(out, intrinsic_index("literal"))
     }
   } else if kind == "literal" {
-    if node_type(node) == "Float" {
+    if is_double(node_type(node)) {
       byte(out, 68)
       float64_bytes(out, literal_float(node))
     } else { int_const(out, literal_int(node)) }
@@ -1011,6 +1133,16 @@ fn emit_value(out: Int, node: Int, scope: Int) -> Bool {
   else if kind == "call" { emit_call(out, node, scope) }
   else if kind == "array" { emit_array(out, node, scope) }
   else if kind == "propagate" { emit_propagation(out, node, scope) }
+  else if kind == "with" { emit_with(out, node, scope) }
+  else if kind == "template" { emit_template(out, node, scope) }
+  else if kind == "access" {
+    let value = child(node, "value")
+    emit_node(out, value, scope, true)
+    read_value(out, field_access(node_type(value), node_name(node)))
+  } else if kind == "not" {
+    emit_node(out, child(node, "value"), scope, true)
+    byte(out, 69)
+  }
   else { emitter_error("No WebAssembly lowering for " + kind + ".") }
 }
 
@@ -1061,6 +1193,7 @@ fn emit_node(out: Int, node: Int, scope: Int, wants_value: Bool) -> Bool {
   else if kind == "match" { emit_match(out, node, scope, wants_value) }
   else if kind == "assign" or kind == "let" or kind == "var" { emit_assign(out, node, scope, wants_value) }
   else if kind == "while" { emit_while(out, node, scope) }
+  else if kind == "break" or kind == "continue" { emit_exit(out, node) }
   else if kind == "together" { emit_together(out, group(node, "body"), scope) }
   else if kind == "each" { emit_each(out, node, scope) }
   else if kind == "for" { emit_for(out, node, scope) }
@@ -1175,7 +1308,7 @@ fn grow_failed(out: Int) -> Bool {
 }
 
 fn store_kind(out: Int, kind: String, offset: Int) -> Bool {
-  at_offset(out, if kind == "Float" { 57 } else { 54 }, kind, offset)
+  at_offset(out, if is_double(kind) { 57 } else { 54 }, kind, offset)
 }
 
 // Stop the call when the position is outside the list. Comparing without a sign also catches negatives.
@@ -1540,6 +1673,333 @@ fn compare_steps(out: Int, width: Int) -> Bool {
   end_loop(out)
 }
 
+// Say whether the left text comes before the right one (-1), after it (1), or is the same (0). UTF-8 keeps
+// the order of characters, so comparing bytes is enough.
+fn compare_body() -> Int {
+  let left = 0
+  let right = 1
+  let size = 2
+  let rest = 3
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 2)
+  byte(body, 127)
+  load_part(body, left, 0)
+  load_part(body, right, 0)
+  byte(body, 107)
+  put(body, rest)
+  load_part(body, left, 0)
+  load_part(body, right, 0)
+  get(body, rest)
+  int_const(body, 0)
+  byte(body, 72)
+  byte(body, 27)
+  put(body, size)
+  emit_copy_check(body, size)
+  load_part(body, left, 4)
+  put(body, left)
+  load_part(body, right, 4)
+  put(body, right)
+  byte(body, 2)
+  byte(body, 64)
+  byte(body, 3)
+  byte(body, 64)
+  get(body, size)
+  byte(body, 69)
+  indexed(body, 13, 1)
+  get(body, left)
+  load_bytes(body, 1)
+  get(body, right)
+  load_bytes(body, 1)
+  byte(body, 71)
+  begin_if(body, "", false)
+  int_const(body, -1)
+  int_const(body, 1)
+  get(body, left)
+  load_bytes(body, 1)
+  get(body, right)
+  load_bytes(body, 1)
+  byte(body, 73)
+  byte(body, 27)
+  byte(body, 15)
+  byte(body, 11)
+  advance(body, left, 1)
+  advance(body, right, 1)
+  advance(body, size, -1)
+  end_loop(body)
+  // One text starts with the other, so the shorter one comes first.
+  get(body, rest)
+  int_const(body, 0)
+  byte(body, 74)
+  get(body, rest)
+  int_const(body, 0)
+  byte(body, 72)
+  byte(body, 107)
+  byte(body, 11)
+  body
+}
+
+// Turning a Float that doesn't fit into an Int stops the call.
+fn number_body(work: String) -> Int {
+  let body = buffer()
+  if work == "round" or work == "round:Decimal" {
+    byte(body, 1)
+    byte(body, 1)
+    byte(body, 124)
+  } else { byte(body, 0) }
+  if work == "round:Decimal" or work == "floor:Decimal" or work == "ceiling:Decimal" {
+    get(body, 0)
+    float_const(body, 10000.0)
+    byte(body, 163)
+    put(body, 0)
+  }
+  get(body, 0)
+  if work == "to_float" { byte(body, 183) }
+  else {
+    if work == "floor" or work == "floor:Decimal" { byte(body, 156) }
+    if work == "ceiling" or work == "ceiling:Decimal" { byte(body, 155) }
+    if work == "round" or work == "round:Decimal" {
+      // Half goes away from zero. Taking the whole part off first keeps the half exact.
+      byte(body, 157)
+      put(body, 1)
+      get(body, 1)
+      float_const(body, 1.0)
+      get(body, 0)
+      byte(body, 166)
+      float_const(body, 0.0)
+      get(body, 0)
+      get(body, 1)
+      byte(body, 161)
+      byte(body, 153)
+      float_const(body, 0.5)
+      byte(body, 102)
+      byte(body, 27)
+      byte(body, 160)
+    }
+    byte(body, 170)
+  }
+  byte(body, 11)
+  body
+}
+
+// Stop the call when a result is past the largest or smallest number of its kind.
+fn emit_limit(out: Int, slot: Int, most: Float, decimal: Bool) -> Bool {
+  get(out, slot)
+  byte(out, 153)
+  float_const(out, most)
+  byte(out, 101)
+  byte(out, 69)
+  begin_if(out, "", false)
+  int_const(out, if decimal { 1 } else { 0 })
+  call(out, intrinsic_index("limit"))
+  byte(out, 26)
+  byte(out, 11)
+}
+
+fn most_of(decimal: Bool) -> Float { if decimal { 5000000000000000.0 } else { 9007199254740991.0 } }
+
+// Two 64-bit whole numbers on the stack, from the two Floats given to the function.
+fn whole_pair(out: Int) -> Bool {
+  get(out, 0)
+  byte(out, 176)
+  get(out, 1)
+  byte(out, 176)
+}
+
+// Sums and changes of kind that need little more than one instruction and a check.
+fn precise_body(work: String) -> Int {
+  let body = buffer()
+  byte(body, 1)
+  byte(body, 1)
+  byte(body, 124)
+  let result = if work == "to_int" or work == "to_long" or work == "to_float:Long" or work == "to_float:Decimal" or work == "to_decimal" or work == "to_decimal:Long" { 1 } else { 2 }
+  let decimal = work == "Decimal+" or work == "Decimal-" or work == "to_decimal" or work == "to_decimal:Long"
+  if work == "to_int" {
+    get(body, 0)
+    byte(body, 170)
+    byte(body, 11)
+    return body
+  }
+  if work == "Long/" or work == "Long%" {
+    whole_pair(body)
+    byte(body, if work == "Long/" { 127 } else { 129 })
+    byte(body, 185)
+  } else if result == 2 {
+    get(body, 0)
+    get(body, 1)
+    byte(body, if work == "Long+" or work == "Decimal+" { 160 } else if work == "Long*" { 162 } else { 161 })
+    // Adding 0 turns a negative zero into a plain one.
+    float_const(body, 0.0)
+    byte(body, 160)
+  } else {
+    get(body, 0)
+    if work == "to_long" or work == "to_decimal" { byte(body, 183) }
+    if decimal or work == "to_float:Decimal" {
+      float_const(body, 10000.0)
+      byte(body, if decimal { 162 } else { 163 })
+    }
+  }
+  put(body, result)
+  emit_limit(body, result, most_of(decimal), decimal)
+  get(body, result)
+  byte(body, 11)
+  body
+}
+
+fn long_const(out: Int, value: Int) -> Bool {
+  int_const(out, value)
+  byte(out, 172)
+}
+
+fn long_locals(out: Int, count: Int) -> Bool {
+  byte(out, 2)
+  byte(out, 1)
+  byte(out, 124)
+  byte(out, count)
+  byte(out, 126)
+}
+
+// Multiply exactly. Each side is split at 10,000, so no part of the sum passes 64 bits.
+fn decimal_times_body() -> Int {
+  let body = buffer()
+  let result = 2
+  let a = 3
+  let b = 4
+  let rest = 5
+  long_locals(body, 3)
+  get(body, 0)
+  get(body, 1)
+  byte(body, 162)
+  float_const(body, 10000.0)
+  byte(body, 163)
+  put(body, result)
+  // This is close enough to refuse anything that wouldn't fit below.
+  emit_limit(body, result, 6000000000000000.0, true)
+  whole_pair(body)
+  put(body, b)
+  put(body, a)
+  // The two lower parts give the digits to round.
+  get(body, a)
+  long_const(body, 10000)
+  byte(body, 129)
+  get(body, b)
+  long_const(body, 10000)
+  byte(body, 129)
+  byte(body, 126)
+  put(body, rest)
+  get(body, a)
+  long_const(body, 10000)
+  byte(body, 127)
+  get(body, b)
+  byte(body, 126)
+  get(body, a)
+  long_const(body, 10000)
+  byte(body, 129)
+  get(body, b)
+  long_const(body, 10000)
+  byte(body, 127)
+  byte(body, 126)
+  byte(body, 124)
+  get(body, rest)
+  long_const(body, 5000)
+  long_const(body, -5000)
+  get(body, rest)
+  long_const(body, 0)
+  byte(body, 89)
+  byte(body, 27)
+  byte(body, 124)
+  long_const(body, 10000)
+  byte(body, 127)
+  byte(body, 124)
+  byte(body, 185)
+  put(body, result)
+  emit_limit(body, result, most_of(true), true)
+  get(body, result)
+  byte(body, 11)
+  body
+}
+
+// Divide by hand: the whole part, then two more digits at a time, then round.
+fn decimal_over_body() -> Int {
+  let body = buffer()
+  let result = 2
+  let a = 3
+  let b = 4
+  let whole = 5
+  long_locals(body, 3)
+  whole_pair(body)
+  put(body, b)
+  put(body, a)
+  // Dividing by zero stops here.
+  get(body, a)
+  get(body, b)
+  byte(body, 127)
+  put(body, whole)
+  get(body, 0)
+  get(body, 1)
+  byte(body, 163)
+  float_const(body, 10000.0)
+  byte(body, 162)
+  put(body, result)
+  emit_limit(body, result, 6000000000000000.0, true)
+  next_digits(body, a, b, whole)
+  next_digits(body, a, b, whole)
+  get(body, whole)
+  get(body, a)
+  get(body, b)
+  byte(body, 129)
+  byte(body, 185)
+  byte(body, 153)
+  float_const(body, 2.0)
+  byte(body, 162)
+  get(body, 1)
+  byte(body, 153)
+  byte(body, 102)
+  begin_if(body, "!wide", true)
+  long_const(body, -1)
+  long_const(body, 1)
+  get(body, 0)
+  float_const(body, 0.0)
+  byte(body, 99)
+  get(body, 1)
+  float_const(body, 0.0)
+  byte(body, 99)
+  byte(body, 71)
+  byte(body, 27)
+  byte(body, 5)
+  long_const(body, 0)
+  byte(body, 11)
+  byte(body, 124)
+  byte(body, 185)
+  put(body, result)
+  emit_limit(body, result, most_of(true), true)
+  get(body, result)
+  byte(body, 11)
+  body
+}
+
+fn next_digits(out: Int, a: Int, b: Int, whole: Int) -> Bool {
+  get(out, a)
+  get(out, b)
+  byte(out, 129)
+  long_const(out, 100)
+  byte(out, 126)
+  put(out, a)
+  get(out, whole)
+  long_const(out, 100)
+  byte(out, 126)
+  get(out, a)
+  get(out, b)
+  byte(out, 127)
+  byte(out, 124)
+  put(out, whole)
+}
+
+fn float_const(out: Int, value: Float) -> Bool {
+  byte(out, 68)
+  float64_bytes(out, value)
+}
+
 fn load_bytes(out: Int, width: Int) -> Bool {
   byte(out, if width == 8 { 41 } else { 45 })
   byte(out, 0)
@@ -1634,6 +2094,12 @@ fn builtin_body(index: Int, info: FunctionInfo) -> Int {
   else if plan.work == "concat" { concat_body() }
   else if plan.work == "equal" { equal_body() }
   else if plan.work == "int_text" { int_text_body() }
+  else if plan.work == "compare" { compare_body() }
+  else if plan.work == "to_float" or plan.work == "round" or plan.work == "floor" or plan.work == "ceiling" { number_body(plan.work) }
+  else if plan.work == "round:Decimal" or plan.work == "floor:Decimal" or plan.work == "ceiling:Decimal" { number_body(plan.work) }
+  else if plan.work == "Decimal*" { decimal_times_body() }
+  else if plan.work == "Decimal/" { decimal_over_body() }
+  else if plan.precise { precise_body(plan.work) }
   else { constructor_body(index, info) }
 }
 

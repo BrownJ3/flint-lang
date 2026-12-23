@@ -224,7 +224,7 @@ func (pool *requestWorkers) waitFor(ctx context.Context, binding wasmImport, arg
 
 // The Wasm stack stays on the request goroutine. Disk I/O frees its execution
 // slot and the goroutine reacquires a slot before returning to Wasm.
-func (pool *requestWorkers) storageIO(ctx context.Context, operation string, args []json.RawMessage) (any, error) {
+func (pool *requestWorkers) storageIO(ctx context.Context, table, operation string, args []json.RawMessage) (any, error) {
 	pool.pause(ctx)
 	defer pool.resume(ctx)
 	if strings.HasPrefix(operation, "storage_") {
@@ -235,5 +235,5 @@ func (pool *requestWorkers) storageIO(ctx context.Context, operation string, arg
 			return nil, ctx.Err()
 		}
 	}
-	return pool.backend.operate(ctx, operation, args)
+	return pool.backend.of(table).operate(ctx, operation, args)
 }
